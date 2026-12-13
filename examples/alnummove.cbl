@@ -30,4 +30,8 @@
            DISPLAY "[" G-ZERO "]".
            DISPLAY "[" G-DASH "]".
            DISPLAY "[" L-STAR "]".
+           MOVE -123 TO X6.
+           DISPLAY "[" X6 "]".
+           MOVE +42 TO X6.
+           DISPLAY "[" X6 "]".
            STOP RUN.

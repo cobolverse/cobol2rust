@@ -296,6 +296,11 @@ two known M10 divergences (763, 1567), no new gaps.
       comparisons, INSPECT LEADING, a second 01 record under an FD (now an
       error), USAGE INDEX / BINARY-x without PIC (now an error)
 - [x] `tests/audit/` probes + `tools/audit_check.py` (differential vs cobc)
+- [x] Review fixes (2026-12-12, verified against GnuCOBOL 3.1.2): numeric
+      to alphanumeric stores UNSIGNED (MOVE -7 TO PIC X(5) -> "7    ",
+      like cobc); unary-plus literals (+42) parse; a float moved to an
+      alphanumeric item is a loud error (cobc: invalid MOVE statement);
+      tools/audit_check.py runs on Windows too (absolute exe paths)
 
 ### Known gap: division-boundary precision (seed 763; 1/1200 overall)
 GnuCOBOL evaluates COMPUTE/DIVIDE in truncated high-precision **decimal**

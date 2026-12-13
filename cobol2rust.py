@@ -769,12 +769,17 @@ class Parser:
     # -- items / expressions --------------------------------------------------
     def parse_item(self):
         t = self.peek()
-        if t[0] == "op" and t[1] == "-":
+        if t[0] == "op" and t[1] in ("-", "+"):
+            neg = t[1] == "-"
             self.next()
             inner = self.parse_item()
             if inner["k"] == "num":
-                inner["v"] = -inner["v"]
+                if neg:
+                    inner["v"] = -inner["v"]
                 return inner
+            if not neg:
+                raise CobolError(f"line {t[2]}: unary + applies only to "
+                                 "numeric literals")
             return {"k": "neg", "op": inner}
         if t[0] == "num":
             self.next()
@@ -2310,11 +2315,18 @@ class CodeGen:
             if st == "str":
                 # borrow: fields are String, pad_str wants &str (fuzz E0308)
                 return f"pad_str(&({code}), {dest['len']})"
-            # a numeric literal moved to PIC X is left-justified and
-            # space-padded like any alphanumeric value
+            # A numeric value moved to PIC X is left-justified and
+            # space-padded like any alphanumeric value, and GnuCOBOL
+            # stores it WITHOUT its sign: MOVE -7 TO PIC X(5) gives
+            # "7    " (verified against cobc 3.1.2).
             if st == "i64":
-                return f"pad_str(&({code}).to_string(), {dest['len']})"
-            return f"pad_str(&fmt_f64({code}, {dest['dec']}), {dest['len']})"
+                return (f"pad_str(&(({code}) as i64).unsigned_abs()"
+                        f".to_string(), {dest['len']})")
+            # a float has no alphanumeric image at all; cobc rejects the
+            # MOVE outright ("invalid MOVE statement"), so we do too
+            raise CobolError(
+                "moving a floating-point value to an alphanumeric item "
+                "is not supported (GnuCOBOL: invalid MOVE statement)")
         pic = dest.get("picinfo") or {}
         # GnuCOBOL truncates edit PICs at store time too (MOVE 12345.67 TO
         # PIC ZZZZ.99 stores 2345.67), and parse_pic now derives indig/dec

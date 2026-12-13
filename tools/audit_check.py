@@ -33,6 +33,14 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROBES = os.path.join(ROOT, "tests", "audit")
 C2R = os.path.join(ROOT, "cobol2rust.py")
+IS_WIN = os.name == "nt"
+
+
+def binp(td, name):
+    """Absolute path of a built binary in td (Windows needs .exe, and a
+    relative "./x" is resolved against the PARENT's cwd by CreateProcess,
+    not the child's -- POSIX resolves it in the child, hence the split)."""
+    return os.path.join(td, name + (".exe" if IS_WIN else ""))
 
 # Divergences that are understood and tracked elsewhere: reported as
 # KNOWN-DIFF and not counted as failures.
@@ -71,7 +79,7 @@ def probe(path, rustc):
         if rc != 0:
             gc_note = "cobc: " + first_line(e)
         else:
-            rc, gc_out, e = run(["./gc"], td)
+            rc, gc_out, e = run([binp(td, "gc")], td)
             if rc != 0:
                 gc_note = "runtime: " + first_line(e)
                 gc_out = None
@@ -84,7 +92,7 @@ def probe(path, rustc):
         rc, _o, e = run(rustc.split() + ["-O", "p.rs", "-o", "p"], td, 300)
         if rc != 0:
             return pid, "RUSTFAIL", first_line(e), gc_note
-        rc, out, e = run(["./p"], td)
+        rc, out, e = run([binp(td, "p")], td)
         if gc_out is None:
             return pid, "NO-ORACLE", first_line(out) or first_line(e), gc_note
         if rc != 0:
