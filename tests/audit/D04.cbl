@@ -1,0 +1,9 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. PROBE.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 N PIC 99 VALUE 5.
+          88 N-LOW VALUE 1 THRU 9.
+       PROCEDURE DIVISION.
+           IF N-LOW DISPLAY "low".
+           STOP RUN.

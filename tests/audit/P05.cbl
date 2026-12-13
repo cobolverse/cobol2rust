@@ -1,0 +1,11 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. PROBE.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       PROCEDURE DIVISION.
+       MAIN SECTION.
+           PERFORM WORK.
+           STOP RUN.
+       WORK SECTION.
+       W1. DISPLAY "w1".
+       W2. DISPLAY "w2".

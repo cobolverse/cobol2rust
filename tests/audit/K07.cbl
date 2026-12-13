@@ -1,0 +1,9 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. PROBE.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 N PIC 9(3) VALUE 42.
+       01 X PIC X(3) VALUE "042".
+       PROCEDURE DIVISION.
+           IF N = X DISPLAY "equal" ELSE DISPLAY "differ".
+           STOP RUN.

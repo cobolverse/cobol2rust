@@ -143,9 +143,14 @@ def find_gnucobol(cli=None):
         binp = os.path.join(prefix, "bin")
         pk = next((k for k in env if k.upper() == "PATH"), "Path")
         env[pk] = binp + os.pathsep + env.get(pk, "")
-        env["COB_CONFIG_DIR"] = os.path.join(prefix, "share", "gnucobol", "config")
-        env["COB_COPY_DIR"] = os.path.join(prefix, "share", "gnucobol", "copy")
-        env["COB_LIBRARY_PATH"] = os.path.join(prefix, "lib")
+        # A self-built install keeps its config under share/gnucobol; a
+        # distro package (Ubuntu's gnucobol3) already knows its own paths,
+        # so only point cobc somewhere that exists.
+        share = os.path.join(prefix, "share", "gnucobol")
+        if os.path.isdir(os.path.join(share, "config")):
+            env["COB_CONFIG_DIR"] = os.path.join(share, "config")
+            env["COB_COPY_DIR"] = os.path.join(share, "copy")
+            env["COB_LIBRARY_PATH"] = os.path.join(prefix, "lib")
         return prefix, env
     return None, None
 

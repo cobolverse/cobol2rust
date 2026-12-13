@@ -1,0 +1,32 @@
+perform a section:
+  W1
+  W2
+perform thru with GO TO inside the range:
+  P1
+  P3
+perform para until:
+perform para varying:
+  I=01
+  I=03
+  I=05
+perform para n times / var times:
+  hi
+  hi
+  hi
+  hi
+  hi
+perform inline var times:
+inline
+inline
+inline
+perform thru until, with test after:
+  I=01
+  I=02
+exit section:
+  E1
+exit paragraph:
+  X1
+after EXIT PROGRAM (a no-op in a main program)
+GO TO a section, then fall through it:
+  L2
+  F1 (fell into the next section)

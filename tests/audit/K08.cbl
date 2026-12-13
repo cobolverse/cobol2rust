@@ -1,0 +1,10 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. PROBE.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 X PIC X(4) VALUE SPACES.
+       PROCEDURE DIVISION.
+           IF X = SPACES DISPLAY "spaces".
+           MOVE HIGH-VALUE TO X.
+           IF X = HIGH-VALUES DISPLAY "high".
+           STOP RUN.

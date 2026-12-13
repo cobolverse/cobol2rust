@@ -1,0 +1,12 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. PROBE.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 T.
+          05 E PIC 9(2) OCCURS 4 ASCENDING KEY IS E INDEXED BY IX.
+       PROCEDURE DIVISION.
+           MOVE 10 TO E(1). MOVE 20 TO E(2).
+           MOVE 30 TO E(3). MOVE 40 TO E(4).
+           SEARCH ALL E AT END DISPLAY "none"
+               WHEN E(IX) = 30 DISPLAY "found at " IX.
+           STOP RUN.

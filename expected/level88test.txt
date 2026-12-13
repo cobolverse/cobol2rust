@@ -1,0 +1,35 @@
+active
+not closed
+status after SET TRUE: C
+closed and known
+X is closed too
+Q is unknown
+00 other
+04 low
+08 low
+12 other
+16 odd
+20 other
+24 other
+28 other
+32 other
+36 other
+40 other
+44 other
+48 other
+52 high
+56 high
+60 high
+amount negative
+amount zero
+eof Y
+not eof N
+name blank
+count 1
+count 2
+count 3
+flag 1 off
+flag 2 on
+flag 3 off
+up by 5: 15
+down by 12: 03

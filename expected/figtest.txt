@@ -1,0 +1,11 @@
+1 a=spaces
+2 a=high
+3 a>b
+4 a=low
+5 a<b
+6 b not spaces
+7 n=zero
+8 n=zeros
+9 b>low
+10 ****
+11 """"

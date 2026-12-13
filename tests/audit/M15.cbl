@@ -1,0 +1,10 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. PROBE.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 N PIC 99 VALUE 5.
+       PROCEDURE DIVISION.
+           SET N UP BY 3.
+           SET N DOWN BY 1.
+           DISPLAY N.
+           STOP RUN.

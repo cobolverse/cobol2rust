@@ -116,6 +116,20 @@ NUMERIC gaps are the known "integer DISPLAY does not zero-pad" convention
 (see ROADMAP blockers), not bugs. Run this after any codegen / control-flow
 change, and keep the robustness gauntlet green.
 
+## Audit probes
+
+`tests/audit/<ID>.cbl` holds one tiny program per feature ID of the
+2026-12-11 feature audit; `python tools/audit_check.py` runs each through
+cobol2rust and `cobc -x` and compares stdout (docs/AUDIT.md has the table).
+A DIFF is a silently wrong result: fix it or make it a loud error.
+
+## PERFORM ranges
+
+`ret_stack` holds `(return pc, end label of the range's last paragraph)`.
+A paragraph's end label returns only if it matches the top entry, else it
+falls into the next paragraph. Sections are paragraphs flagged `section`
+whose range runs to the next section header (`CodeGen._range`).
+
 ## Common failure modes (seen before, don't repeat)
 
 - New verb word missing from `STMT_KEYWORDS` → previous statement eats it.

@@ -44,7 +44,8 @@ recursive, depth 8).
 | **Arithmetic** | `ADD`/`SUBTRACT` (TO & FROM), `MULTIPLY`, `DIVIDE` (GIVING/REMAINDER), `COMPUTE` with `+ - * /`, parentheses, unary minus |
 | **MOVE** | single, broadcast (`MOVE ZEROS TO ...`), multi-item; truncation of overlong literals into `PIC X` fields |
 | **Conditionals** | `IF/ELSE IF/ELSE`, `EVALUATE` (TRUE/FALSE, expr & value forms, `ALSO`, `THRU`, `OTHER`), relational & boolean operators (`IS GREATER THAN`, `AND/OR/NOT`) |
-| **Control flow** | `PERFORM para[ THRU]`, `PERFORM ... TIMES`, `PERFORM VARYING ... FROM ... BY ... UNTIL`, `WITH TEST BEFORE/AFTER`, `GO TO`, `STOP RUN`, `CONTINUE`, `EXIT` |
+| **Level 88** | condition names with values, lists and `THRU` ranges; `IF cond`, `SET cond TO TRUE/FALSE` |
+| **Control flow** | PROCEDURE DIVISION `SECTION`s, `PERFORM para[ THRU]` (also `UNTIL`/`VARYING`/`n TIMES` out of line), `EXIT SECTION/PARAGRAPH`, `GOBACK`, `PERFORM ... TIMES`, `PERFORM VARYING ... FROM ... BY ... UNTIL`, `WITH TEST BEFORE/AFTER`, `GO TO`, `STOP RUN`, `CONTINUE`, `EXIT` |
 | **String verbs** | `STRING ... DELIMITED BY ... INTO ... SIZE`, `UNSTRING ... DELIMITED BY ... INTO ... COUNT IN/COUNTS IN`, `INSPECT TALLYING/REPLACING ALL/FIRST/LEADING/TRAILING`, ON/NOT ON SIZE ERROR |
 | **Tables** | `OCCURS n`, `OCCURS n TO m DEPENDING ON var`, subscripting (bounds-safe), `SET index TO n`, index arithmetic, `SEARCH`/`SEARCH ALL` (linear scan), `AT END`, `SORT tbl [ASCENDING\|DESCENDING]` (stable in-memory sort of a flat table; int/float/string elements) |
 | **File I/O** | `FD` + `VALUE OF FILE-ID`, line-based sequential files via `std::fs`: `OPEN INPUT/OUTPUT/I-O/EXTEND`, `READ ... INTO ... AT END/NOT AT END` (inline or paragraph), `WRITE`, `REWRITE`, `CLOSE` |

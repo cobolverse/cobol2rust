@@ -1,0 +1,12 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. PROBE.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 A PIC S9(4)V99 VALUE -12.5.
+       01 E1 PIC ZZZ9.99CR.
+       01 E2 PIC 99/99/99.
+       PROCEDURE DIVISION.
+           MOVE A TO E1.
+           MOVE 123199 TO E2.
+           DISPLAY "[" E1 "][" E2 "]".
+           STOP RUN.

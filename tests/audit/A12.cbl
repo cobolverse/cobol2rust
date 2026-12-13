@@ -1,0 +1,10 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. PROBE.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 A PIC 9(4) VALUE 0.
+       01 B PIC 9 VALUE 3.
+       PROCEDURE DIVISION.
+           COMPUTE A = 2 ** B + 10 ** 2.
+           DISPLAY A.
+           STOP RUN.
