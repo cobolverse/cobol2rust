@@ -401,6 +401,12 @@ class Parser:
                 self.expect_dot()
                 self._last_fd = None
                 continue
+            if t[0] == "word" and t[1].upper() == "SD":
+                raise CobolError(
+                    f"line {t[2]}: SD (sort-file) records and file-based "
+                    "SORT ... USING/GIVING are not supported in v1 (see the "
+                    "ROADMAP non-goals); to generate programs cobol2rust "
+                    "accepts, use crustsmith --compat cobol2rust")
             if t[0] == "word" and t[1].upper() == "FD":
                 self._last_fd = None
                 self._parse_fd()
@@ -444,6 +450,15 @@ class Parser:
                 "description; record areas that share storage are not "
                 "supported yet (audit F20)")
         name = self.ident()
+
+        # REDEFINES is a v1 known limitation; name it here instead of
+        # failing cryptically deeper in the clause parse.
+        nxt = self.peek()
+        if nxt and nxt[0] == "word" and nxt[1].upper() == "REDEFINES":
+            raise CobolError(
+                f"line {t[2]}: REDEFINES is not supported in v1 (see the "
+                "ROADMAP known limitations); to generate programs cobol2rust "
+                "accepts, use crustsmith --compat cobol2rust")
 
         # FILLER is not a referenceable name, and several FILLERs may
         # share one parent (COBOL). Give each a unique internal name and
