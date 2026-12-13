@@ -1,0 +1,20 @@
+date 2026/12/13
+after month move 20260713 END
+day 14
+group image [20260714END]
+amount bytes [001234u]
+amount +00010.00
+amount +00045.67
+name ABC num 123
+body ABC128
+pack -01234
+pack +00042
+code 1 AA
+code 2 BB
+code 3 CC
+codes AAZZCC first AA rest ZZCC
+codes AAQQQQ
+date-x move 12345678 1234
+rec [N      ]
+init [       ]
+body-a blank

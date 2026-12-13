@@ -451,14 +451,15 @@ class Parser:
                 "supported yet (audit F20)")
         name = self.ident()
 
-        # REDEFINES is a v1 known limitation; name it here instead of
-        # failing cryptically deeper in the clause parse.
-        nxt = self.peek()
-        if nxt and nxt[0] == "word" and nxt[1].upper() == "REDEFINES":
-            raise CobolError(
-                f"line {t[2]}: REDEFINES is not supported in v1 (see the "
-                "ROADMAP known limitations); to generate programs cobol2rust "
-                "accepts, use crustsmith --compat cobol2rust")
+        # REDEFINES target: a sibling declared earlier at the same level.
+        # The byte layout that makes both names views of one storage area
+        # is computed in CodeGen (_layout).
+        redefines = None
+        if self.eat_word("REDEFINES"):
+            redefines = self.ident()
+            if level in (66, 77, 88):
+                raise CobolError(f"line {t[2]}: REDEFINES on a level "
+                                 f"{level} item is not supported")
 
         # FILLER is not a referenceable name, and several FILLERs may
         # share one parent (COBOL). Give each a unique internal name and
@@ -484,7 +485,23 @@ class Parser:
 
         item = {"name": full, "short": name, "level": level,
                 "field": field_name(full), "pic": None, "value": None,
-                "parents": parents, "filler": is_filler}
+                "parents": parents, "filler": is_filler, "line": t[2],
+                "usage": "display"}
+        if redefines is not None:
+            tgt = (parents[-1] + "-" + redefines) if parents else redefines
+            prev = next((x for x in reversed(self.items)
+                         if x["name"] == tgt and x["level"] == level), None)
+            if prev is None:
+                raise CobolError(
+                    f"line {t[2]}: {name} REDEFINES {redefines}: no item "
+                    f"{redefines} at level {level:02d} directly before it")
+            item["redefines"] = tgt
+        # usage declared on a group applies to its elementary items
+        for g in reversed(parents):
+            gi = next((x for x in self.items if x["name"] == g), None)
+            if gi is not None and gi.get("usage") == "comp3":
+                item["usage"] = "comp3"
+                break
 
         # optional PIC
         pic = None
@@ -515,6 +532,10 @@ class Parser:
             while not self.at_dot() and self.peek()[0] != "eof":
                 if self.at_word("PIC"):
                     break
+                if self.at_word("COMP-3") or self.at_word("PACKED-DECIMAL"):
+                    item["usage"] = "comp3"
+                    self.next()
+                    continue
                 if self.at_word("VALUE") or self.at_word("VALUES"):
                     # group VALUE: a figurative constant fills every
                     # elementary field that has no VALUE of its own
@@ -566,6 +587,8 @@ class Parser:
             t = self.peek()
             if t[0] == "word" and t[1].upper() in ("DISPLAY", "COMP-3",
                                                    "PACKED-DECIMAL"):
+                item["usage"] = ("display" if t[1].upper() == "DISPLAY"
+                                 else "comp3")
                 self.next()
                 continue
             if t[0] == "word" and t[1].upper() in (
@@ -1955,6 +1978,193 @@ class CodeGen:
                 self.para_label[p["name"]] = None  # filled after id assignment
         self.out = []          # (id, comment, [lines])
         self._nid = 0
+        self.areas = []        # byte-storage areas for REDEFINES (_layout)
+        self._layout()
+
+    # -- REDEFINES: byte storage ---------------------------------------------
+    #
+    # Fields normally live as separate typed Rust values (i64 / f64 /
+    # String). A record that uses REDEFINES is different: two names view
+    # the same bytes. Such a record becomes an *area*, a Vec<u8> holding
+    # its physical image (PIC X as Latin-1 bytes, zoned DISPLAY digits with
+    # a GnuCOBOL-style trailing overpunch sign, COMP-3 packed decimal).
+    # Its elementary fields keep their typed Rust values as a cache, plus a
+    # shadow copy. Before every statement `ctx.__sync()` re-encodes each
+    # field whose value differs from its shadow into the area, then
+    # decodes every field of the area, so a store through one name is seen
+    # through every other name at the next statement.
+
+    def _layout(self):
+        items = self.p.items
+        by = {it["name"]: it for it in items}
+        children, roots = {}, []
+        for it in items:
+            if it["parents"]:
+                children.setdefault(it["parents"][-1], []).append(it)
+            else:
+                roots.append(it)
+        self._children = children
+
+        def esize(it):
+            pic = it.get("picinfo") or {}
+            if pic.get("edit") is not None:
+                return len(expand_pic_parens(pic["edit"]))
+            if it["type"] == "str":
+                return it["len"]
+            digits = pic.get("indig", 0) + pic.get("dec", 0)
+            if it.get("usage") == "comp3":
+                return digits // 2 + 1
+            return digits
+
+        def place(it, off):
+            it["off"] = off
+            if it["type"] == "group":
+                cur = end = off
+                for c in children.get(it["name"], []):
+                    if c.get("redefines"):
+                        base = by[c["redefines"]]
+                        end = max(end, base["off"] + place(c, base["off"]))
+                    else:
+                        cur += place(c, cur)
+                        end = max(end, cur)
+                size = end - off
+            else:
+                it["esize"] = esize(it)
+                size = it["esize"] * (it.get("occurs") or 1)
+            it["size"] = size
+            return size
+
+        area_of = {}
+        groups = []                     # [[root, ...], ...]
+        for r in roots:
+            place(r, 0)
+            if r.get("redefines"):
+                k = area_of[r["redefines"]]
+                groups[k].append(r)
+                area_of[r["name"]] = k
+            else:
+                area_of[r["name"]] = len(groups)
+                groups.append([r])
+
+        def subtree(r):
+            out = [r]
+            for c in children.get(r["name"], []):
+                out.extend(subtree(c))
+            return out
+
+        fd_recs = {id(fd.get("rec")) for fd in self.p.files.values()}
+        for rs in groups:
+            members = [x for r in rs for x in subtree(r)]
+            if not any(x.get("redefines") for x in members):
+                continue
+            k = len(self.areas)
+            for x in members:
+                where = f"line {x.get('line', '?')}: {x['short']}"
+                if id(x) in fd_recs:
+                    raise CobolError(
+                        f"{where}: REDEFINES in a FILE SECTION record is not "
+                        "supported yet (audit D07/D08)")
+                if x["type"] != "group":
+                    pic = x.get("picinfo") or {}
+                    if pic.get("edit") is not None:
+                        raise CobolError(
+                            f"{where}: numeric-edited item in a record that "
+                            "uses REDEFINES is not supported yet")
+                    if x.get("odo"):
+                        raise CobolError(
+                            f"{where}: OCCURS DEPENDING ON in a record that "
+                            "uses REDEFINES is not supported yet")
+                if self._under_redef(x, by) and x.get("value") is not None:
+                    raise CobolError(
+                        f"{where}: VALUE is not allowed in a redefining item "
+                        "or under one (COBOL); give it to the redefined item")
+                x["area"] = k
+            self.areas.append({
+                "size": max(r["size"] for r in rs),
+                "leaves": [x for x in members if x["type"] != "group"]})
+        self._by_all = by
+
+    def _under_redef(self, x, by=None, below=None):
+        """Does x, or an ancestor of x below group `below`, REDEFINE?"""
+        by = by or self._by_all
+        chain = list(x["parents"]) + [x["name"]]
+        if below is not None:
+            chain = chain[chain.index(below["name"]) + 1:]
+        return any(by[n].get("redefines") for n in chain if n in by)
+
+    def _is_area_group(self, g):
+        return g is not None and g["type"] == "group" \
+            and g.get("area") is not None
+
+    def _area_str(self, g, prefix="ctx."):
+        return "__dec_str(&%s__area%d, %d, %d)" % (prefix, g["area"],
+                                                   g["off"], g["size"])
+
+    def _area_store(self, g, code):
+        """Lines storing alphanumeric code into overlay group g's bytes."""
+        return ["ctx.__sync();",
+                "{ let __v = pad_str(&(%s), %d); "
+                "__enc_str(&mut ctx.__area%d, %d, %d, &__v); }"
+                % (code, g["size"], g["area"], g["off"], g["size"]),
+                "ctx.__decode();"]
+
+    def _leaf_codec(self, lf, elem, off):
+        """(encode_stmt, decode_stmt) Rust for one element of leaf lf."""
+        a = "self.__area%d" % lf["area"]
+        pic = lf.get("picinfo") or {}
+        n = lf["esize"]
+        if lf["type"] == "str":
+            return ("__enc_str(&mut %s, %s, %d, &%s);" % (a, off, n, elem),
+                    "%s = __dec_str(&%s, %s, %d);" % (elem, a, off, n))
+        signed = "true" if pic.get("signed") else "false"
+        dec = pic.get("dec", 0) if lf["type"] == "f64" else 0
+        if lf["type"] == "f64":
+            scaled = ("((__trunc_f64(%s, %d) * %d.0).round() as i64)"
+                      % (elem, dec, 10 ** dec))
+        else:
+            scaled = elem
+        if lf.get("usage") == "comp3":
+            enc = "__enc_packed(&mut %s, %s, %d, %s, %s);" % (a, off, n,
+                                                             scaled, signed)
+            raw = "__dec_packed(&%s, %s, %d)" % (a, off, n)
+        else:
+            enc = "__enc_zoned(&mut %s, %s, %d, %s, %s);" % (a, off, n,
+                                                            scaled, signed)
+            raw = "__dec_zoned(&%s, %s, %d, %s)" % (a, off, n, signed)
+        if lf["type"] == "f64":
+            return enc, "%s = (%s as f64) / %d.0;" % (elem, raw, 10 ** dec)
+        return enc, "%s = %s;" % (elem, raw)
+
+    def _area_methods(self):
+        """impl block: __init_areas, __decode, __sync."""
+        init, dec, sync = [], [], []
+        for ar in self.areas:
+            for lf in ar["leaves"]:
+                f = lf["field"]
+                n = lf.get("occurs")
+                if n:
+                    e, d = self._leaf_codec(lf, "self.%s[__i]" % f,
+                                            "%d + __i * %d" % (lf["off"],
+                                                               lf["esize"]))
+                    e = "for __i in 0..%d { %s }" % (n, e)
+                    d = "for __i in 0..%d { %s }" % (n, d)
+                else:
+                    e, d = self._leaf_codec(lf, "self.%s" % f, str(lf["off"]))
+                if not self._under_redef(lf):
+                    init.append(e)
+                dec.append(d)
+                dec.append("self.__sh_%s = self.%s.clone();" % (f, f))
+                sync.append("if self.%s != self.__sh_%s { %s __ch = true; }"
+                            % (f, f, e))
+        ind = "\n        "
+        return ("impl __Ctx {\n"
+                "    fn __init_areas(&mut self) {" + ind + ind.join(init)
+                + ind + "self.__decode();\n    }\n"
+                "    fn __decode(&mut self) {" + ind + ind.join(dec)
+                + "\n    }\n"
+                "    fn __sync(&mut self) {" + ind + "let mut __ch = false;"
+                + ind + ind.join(sync) + ind
+                + "if __ch { self.__decode(); }\n    }\n}\n\n")
 
     # -- helpers -----------------------------------------------------------
     def item(self, ref, allow_group=False):
@@ -2056,6 +2266,9 @@ class CodeGen:
                              f"ambiguous ({names}); qualify it fully")
         if len(fields) == 1:
             return fields[0]
+        if len(cands) == 1:
+            return cands[0]       # a nested group named by its short name
+        return None
 
     def _odo_field(self, odo, what="OCCURS DEPENDING ON"):
         """Resolve the runtime-length variable of an OCCURS DEPENDING ON
@@ -2099,6 +2312,13 @@ class CodeGen:
             return f"({node['v']}i64)", "i64"
         if k == "str":
             return f"{self.rust_str(node['v'])}", "str"
+        if k in ("var", "sub"):
+            g = self._group_of(node)
+            if self._is_area_group(g):
+                if k == "sub":
+                    raise CobolError(f"{node['name']}: a subscripted group "
+                                     "is not supported")
+                return self._area_str(g), "str"
         if k == "var":
             it = self.item(node)
             return f"ctx.{it['field']}", it["type"]
@@ -2183,9 +2403,9 @@ class CodeGen:
             l, r = cl["l"], cl["r"]
             # a figurative constant takes the length of the other operand
             if r.get("fig") and l.get("k") in ("var", "sub"):
-                r = self._fill_fig(r, self.item(l))
+                r = self._fill_fig(r, self.item(l, allow_group=True))
             if l.get("fig") and r.get("k") in ("var", "sub"):
-                l = self._fill_fig(l, self.item(r))
+                l = self._fill_fig(l, self.item(r, allow_group=True))
             lc, lt = self.expr(l)
             rc, rt = self.expr(r)
             # numeric item vs alphanumeric: compare as alphanumeric
@@ -2239,12 +2459,13 @@ class CodeGen:
     def _fill_fig(self, node, it):
         """SPACES / HIGH-VALUES / LOW-VALUES / QUOTES / ALL "lit" repeat to
         fill an alphanumeric item (a bare literal would be space-padded)."""
-        if not node.get("fig") or it.get("type") != "str" or not it["len"]:
+        n = it.get("size") if self._is_area_group(it) else it.get("len")
+        if not node.get("fig") or not n or not (
+                it.get("type") == "str" or self._is_area_group(it)):
             return node
         if node["k"] == "num":                 # ZERO into PIC X: "000"
-            return {"k": "str", "v": "0" * it["len"], "dec": 0}
+            return {"k": "str", "v": "0" * n, "dec": 0}
         v = node["v"]
-        n = it["len"]
         return dict(node, v=(v * (n // len(v) + 1))[:n])
 
     def cmp_code(self, lc, lt, op, rc, rt):
@@ -2572,6 +2793,45 @@ class CodeGen:
             single = len(s["srcs"]) == 1
             for j, d in enumerate(s["dests"]):
                 dit = self.item(d, allow_group=True)
+                src = s["srcs"][0] if single else s["srcs"][j]
+                sg = self._group_of(src)
+                if self._is_area_group(dit):
+                    # a record with REDEFINES: an alphanumeric move into
+                    # its bytes, as COBOL defines a group MOVE
+                    if sg is not None and not self._is_area_group(sg):
+                        raise CobolError(
+                            f"MOVE {sg['name']} TO {dit['name']}: moving a "
+                            "group into a record that uses REDEFINES needs "
+                            "the source to use REDEFINES too (byte image)")
+                    img = self._alnum_image(src) if sg is None else None
+                    sit = (self.item(src) if sg is None and src.get("k")
+                           == "var" else None)
+                    if sit is not None and sit.get("area") is not None:
+                        # a group move takes the source's bytes as they are
+                        img = "__dec_str(&ctx.__area%d, %d, %d)" % (
+                            sit["area"], sit["off"], sit["size"])
+                    if img is not None:
+                        sc, st = img, "str"
+                    else:
+                        sc, st = self.expr(self._fill_fig(src, dit))
+                    if st != "str":
+                        if src.get("k") == "num" and st == "i64":
+                            sc = self.rust_str(str(abs(src["v"])))
+                        else:
+                            raise CobolError(
+                                f"MOVE to group {dit['name']}: the source "
+                                "must be alphanumeric or an integer")
+                    lines.extend(self._area_store(dit, sc))
+                    continue
+                if self._is_area_group(sg):
+                    if dit["type"] != "str":
+                        raise CobolError(
+                            f"MOVE {sg['name']} TO {dit['name']}: a group "
+                            "moves only to an alphanumeric item or a group "
+                            "that uses REDEFINES")
+                    sc, st = self.expr(src)
+                    lines.extend(self.store(d, sc, st, dit))
+                    continue
                 if dit["type"] == "group":
                     # MOVE group TO group: pairwise elementary copy
                     if not single:
@@ -2797,6 +3057,9 @@ class CodeGen:
             ops = []
             for it in s["items"]:
                 g = self._group_of(it)
+                if self._is_area_group(g):
+                    ops.append((self._area_str(g), "str", {}, 0))
+                    continue
                 if g is None:
                     code, t = self.expr(it)
                     pic = {}
@@ -3110,6 +3373,10 @@ class CodeGen:
                 if dit["type"] == "group":
                     # INITIALIZE of a group resets every elementary field
                     for lf in self.leaves_of(dit):
+                        # INITIALIZE skips items under a REDEFINES
+                        if self._is_area_group(dit) and \
+                                self._under_redef(lf, below=dit):
+                            continue
                         lines.extend(self._init_one(lf, None))
                     continue
                 lines.extend(self._init_one(dit, d))
@@ -3282,10 +3549,19 @@ class CodeGen:
                 inits.append(f"            {it['field']}: vec![{dflt}; {n}],")
             else:
                 inits.append(f"            {it['field']}: {dflt},")
+            if it.get("area") is not None:
+                fields.append(f"    __sh_{it['field']}: {t},")
+                inits.append(inits[-1].replace(f" {it['field']}:",
+                                               f" __sh_{it['field']}:", 1))
+        for k, ar in enumerate(self.areas):
+            fields.append(f"    __area{k}: Vec<u8>,")
+            inits.append(f"            __area{k}: vec![0u8; {ar['size']}],")
         struct = "#[derive(Clone)]\nstruct __Ctx {\n" + "\n".join(fields) + "\n}\n\n"
-        struct += "impl __Ctx {\n    fn new() -> Self {\n        Self {\n"
+        struct += "impl __Ctx {\n    fn new() -> Self {\n        let mut __s = Self {\n"
         struct += "\n".join(inits)
-        struct += "\n        }\n    }\n}\n\n"
+        struct += ("\n        };\n        __s.__init_areas();\n        __s\n"
+                   "    }\n}\n\n")
+        struct += self._area_methods()
 
         body = []
         for sid, comment, lines in self.out:
@@ -3304,6 +3580,7 @@ class CodeGen:
     let mut __files: std::collections::HashMap<String, __FileState> =
         std::collections::HashMap::new();
     'prog: loop {
+        ctx.__sync();
         match pc {
 %s
             _ => break 'prog,
@@ -3315,6 +3592,78 @@ class CodeGen:
 
 PRELUDE = """// Generated by cobol2rust -- DO NOT EDIT.
 #![allow(dead_code, unused_imports, unused_variables, unused_mut, unused_parens)]
+
+// Byte images for records that use REDEFINES (see CodeGen._layout).
+fn __enc_str(a: &mut [u8], off: usize, len: usize, s: &str) {
+    let mut cs = s.chars();
+    for k in 0..len {
+        a[off + k] = match cs.next() {
+            Some(c) if (c as u32) < 256 => c as u32 as u8,
+            Some(_) => b'?',
+            None => b' ',
+        };
+    }
+}
+
+fn __dec_str(a: &[u8], off: usize, len: usize) -> String {
+    a[off..off + len].iter().map(|&b| b as char).collect()
+}
+
+// Zoned decimal: one ASCII digit per byte; a negative signed value carries
+// its sign in the last byte as GnuCOBOL does ('0'..'9' -> 'p'..'y').
+fn __enc_zoned(a: &mut [u8], off: usize, n: usize, v: i64, signed: bool) {
+    let mut m = v.unsigned_abs();
+    for k in (0..n).rev() {
+        a[off + k] = b'0' + (m % 10) as u8;
+        m /= 10;
+    }
+    if signed && v < 0 && n > 0 {
+        a[off + n - 1] += 0x40;
+    }
+}
+
+// Bytes that are not digits read as their low nibble (spaces as 0),
+// like GnuCOBOL's COB_D2I; such data is invalid COBOL either way.
+fn __dec_zoned(a: &[u8], off: usize, n: usize, signed: bool) -> i64 {
+    let mut v: i64 = 0;
+    let mut neg = false;
+    for k in 0..n {
+        let mut b = a[off + k];
+        if signed && k + 1 == n && (0x70..=0x79).contains(&b) {
+            neg = true;
+            b -= 0x40;
+        }
+        v = v * 10 + (b & 0x0F).min(9) as i64;
+    }
+    if neg { -v } else { v }
+}
+
+// Packed decimal (COMP-3): two digits per byte, sign in the last nibble
+// (C positive, D negative, F unsigned).
+fn __enc_packed(a: &mut [u8], off: usize, nb: usize, v: i64, signed: bool) {
+    let mut m = v.unsigned_abs();
+    let mut nib = vec![0u8; nb * 2];
+    nib[nb * 2 - 1] = if !signed { 0x0F } else if v < 0 { 0x0D } else { 0x0C };
+    for k in (0..nb * 2 - 1).rev() {
+        nib[k] = (m % 10) as u8;
+        m /= 10;
+    }
+    for k in 0..nb {
+        a[off + k] = (nib[2 * k] << 4) | nib[2 * k + 1];
+    }
+}
+
+fn __dec_packed(a: &[u8], off: usize, nb: usize) -> i64 {
+    let mut v: i64 = 0;
+    for k in 0..nb {
+        let b = a[off + k];
+        v = v * 10 + (b >> 4).min(9) as i64;
+        if k + 1 < nb {
+            v = v * 10 + (b & 0x0F).min(9) as i64;
+        }
+    }
+    if a[off + nb - 1] & 0x0F == 0x0D { -v } else { v }
+}
 
 fn pad_str(s: &str, n: usize) -> String {
     let mut out = String::from(s);

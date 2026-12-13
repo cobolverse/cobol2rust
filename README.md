@@ -44,6 +44,7 @@ recursive, depth 8).
 | **Arithmetic** | `ADD`/`SUBTRACT` (TO & FROM), `MULTIPLY`, `DIVIDE` (GIVING/REMAINDER), `COMPUTE` with `+ - * /`, parentheses, unary minus |
 | **MOVE** | single, broadcast (`MOVE ZEROS TO ...`), multi-item; truncation of overlong literals into `PIC X` fields |
 | **Conditionals** | `IF/ELSE IF/ELSE`, `EVALUATE` (TRUE/FALSE, expr & value forms, `ALSO`, `THRU`, `OTHER`), relational & boolean operators (`IS GREATER THAN`, `AND/OR/NOT`) |
+| **REDEFINES** | elementary, group, table (OCCURS) and 01-level overlays with a byte-exact image: PIC X, zoned DISPLAY numerics (overpunch sign) and COMP-3 |
 | **Level 88** | condition names with values, lists and `THRU` ranges; `IF cond`, `SET cond TO TRUE/FALSE` |
 | **Control flow** | PROCEDURE DIVISION `SECTION`s, `PERFORM para[ THRU]` (also `UNTIL`/`VARYING`/`n TIMES` out of line), `EXIT SECTION/PARAGRAPH`, `GOBACK`, `PERFORM ... TIMES`, `PERFORM VARYING ... FROM ... BY ... UNTIL`, `WITH TEST BEFORE/AFTER`, `GO TO`, `STOP RUN`, `CONTINUE`, `EXIT` |
 | **String verbs** | `STRING ... DELIMITED BY ... INTO ... SIZE`, `UNSTRING ... DELIMITED BY ... INTO ... COUNT IN/COUNTS IN`, `INSPECT TALLYING/REPLACING ALL/FIRST/LEADING/TRAILING`, ON/NOT ON SIZE ERROR |

@@ -3,7 +3,10 @@
 > Goal: a self-contained COBOL→Rust compiler (single Python file, no deps)
 > that compiles a useful subset of COBOL 85/2002 to native Rust binaries.
 
-## Current status: M12 audit follow-up COMPLETE (PRs #2, #3 merged) -- v0.3.0 ✅
+## Current status: M12 audit follow-up COMPLETE (PRs #2, #3 merged) -- v0.3.0 ✅; M13 REDEFINES in review
+
+M13 (2026-12-13, issue #1): REDEFINES via byte storage, see the M13
+section below. Golden suite 39/39; audit probes D07/D08 MATCH.
 
 M12 (2026-12-12/13, issue #1, PR #2 + stacked PR #3): sections,
 PERFORM ... THRU ranges (ret_stack range-end semantics), level-88
@@ -306,6 +309,33 @@ two known M10 divergences (763, 1567), no new gaps.
       alphanumeric item is a loud error (cobc: invalid MOVE statement);
       tools/audit_check.py runs on Windows too (absolute exe paths)
 
+### M13 — REDEFINES (audit D07/D08)
+- [x] A record (01 tree, plus 01-level items that REDEFINE it) that uses
+      REDEFINES anywhere becomes an *area*: a `Vec<u8>` holding its
+      physical image. Layout: PIC X one byte per char (Latin-1), DISPLAY
+      numeric one digit per byte with GnuCOBOL's trailing overpunch for
+      negatives ('0'..'9' -> 'p'..'y'), COMP-3 packed (C/D/F sign nibble);
+      a REDEFINES starts at its target's offset, the group extent is the max
+- [x] The area's elementary fields keep their typed Rust values plus a
+      shadow copy. `ctx.__sync()` runs before every statement: each field
+      that differs from its shadow is encoded into the area, then every
+      field of the area is decoded again. A store through one name is seen
+      through every other name at the next statement.
+- [x] Groups in an area are alphanumeric byte strings: MOVE (to/from),
+      DISPLAY, comparisons, figurative fills; INITIALIZE skips REDEFINES
+      parts (COBOL rule); initial bytes come from the redefined items'
+      VALUEs, extra bytes of a longer 01 redefinition are zero (as cobc)
+- [x] Loud errors: REDEFINES in FILE SECTION records, edited PICs or ODO
+      in an area, VALUE in a redefining item
+- [x] Verified: `examples/redefinestest.cbl` byte-identical to GnuCOBOL
+      3.1.2; audit probes D07/D08 MATCH; crustsmith (REDEFINES and level-88
+      enabled, no files/sort) 200 programs: 183 match, 16 differ only after
+      text was stored into a numeric view (invalid data: undefined, GnuCOBOL
+      shows garbage, cobol2rust reads non-digits as their low nibble), 1 is
+      an UNSTRING whose source is also a receiver (undefined, unrelated)
+- Known divergence: arithmetic or DISPLAY on a numeric view holding
+  non-numeric bytes. Same decision as seed 1567: not emulated.
+
 ### Known gap: division-boundary precision (seed 763; 1/1200 overall)
 GnuCOBOL evaluates COMPUTE/DIVIDE in truncated high-precision **decimal**
 arithmetic; cobol2rust evaluates in **f64**. When a non-terminating quotient
@@ -420,9 +450,10 @@ architecture change; log blockers at the bottom instead of stopping.
 - rustc via GNU toolchain on this box: `rustup run
   stable-x86_64-pc-windows-gnu rustc ...` (no MSVC linker)
 - Group operands are still rejected in arithmetic, STRING, UNSTRING,
-  INSPECT and SET (a group has no single value there); REDEFINES is
-  unsupported; differently-shaped group MOVEs are a loud error rather
-  than GnuCOBOL's physical byte-overlay (see post-M10 fix)
+  INSPECT and SET for ordinary records (a group has no single value
+  there); differently-shaped group MOVEs between ordinary records are a
+  loud error. Records that use REDEFINES have a byte image (M13), so
+  their groups move, display and compare as bytes.
 - REDEFINES and SD / file-SORT rejections now name the crustsmith
   `--compat cobol2rust` profile: crustsmith emits a strict subset cobol2rust
   accepts (no redefines, no level-88, no sort files). Verified 100/100

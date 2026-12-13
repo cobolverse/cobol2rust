@@ -130,6 +130,16 @@ A paragraph's end label returns only if it matches the top entry, else it
 falls into the next paragraph. Sections are paragraphs flagged `section`
 whose range runs to the next section header (`CodeGen._range`).
 
+## REDEFINES areas (M13)
+
+`CodeGen._layout` gives every item `off`/`size`; a record that uses
+REDEFINES becomes `self.areas[k]` and its items get `area = k`. Fields stay
+typed; `ctx.__sync()` (top of the dispatch loop) encodes changed fields into
+`__areaK` and decodes all of them. Code that writes an area's *bytes*
+directly (group stores, `_area_store`) must call `ctx.__sync()` first and
+`ctx.__decode()` after. A group check is `_is_area_group(g)` (type group
+AND area), never `g.get("area")`: elementary fields carry `area` too.
+
 ## Common failure modes (seen before, don't repeat)
 
 - New verb word missing from `STMT_KEYWORDS` → previous statement eats it.

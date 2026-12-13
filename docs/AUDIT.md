@@ -50,6 +50,8 @@ representative form of its ID, not every form the audit counted.
 | M14 | SET condition TO TRUE | – | **Y** | and TO FALSE |
 | D12 | OCCURS DEPENDING ON | P | **Y** | DISPLAY of a group holding a table is still an error |
 | D13 / B02 | INDEXED BY, KEY; SEARCH ALL | P | P | SEARCH and SEARCH ALL work with an ordinary numeric item as the index, but INDEXED BY and KEY IS in the OCCURS clause are rejected |
+| D07 | REDEFINES of an elementary item | – | **Y** | M13: byte storage for records that use REDEFINES (`examples/redefinestest.cbl`) |
+| D08 | Group, table or packed overlay | – | **Y** | M13: group, OCCURS and COMP-3 views; not yet in FILE SECTION records, with ODO or edited PICs (loud errors) |
 | D14 | Several FILLERs | – | **Y** | fixed in v0.2.1, after the audited snapshot |
 | D19 | Group VALUE, VALUE ALL, figuratives | P | **Y** | group VALUE ZEROS was ignored and VALUE ALL "x" stored one copy. A literal group VALUE is an error |
 | N04 / M05 | Numeric-edited PIC, MOVE to edited | P/– | P | DISPLAY-time editing works; CR, DB and `/` in a PIC are rejected |
@@ -86,10 +88,11 @@ after these changes; seed 763 is the known division gap, as before.
 ## The issue's other actions
 
 - **Unlock order (action 2).** Level 88 (D03/D04) and SECTIONs (P05) are
-  done; D14 was already done. REDEFINES (D07/D08) is next and needs byte
-  storage: today every field is its own Rust `i64`/`f64`/`String`, so two
-  views of one area cannot be expressed. That is the architecture change
-  to plan before anything else on the list.
+  done; D14 was already done. REDEFINES (D07/D08) is done too (ROADMAP
+  M13): a record that uses REDEFINES keeps a byte image. The leading
+  blockers left per corpus are then S11 (`$SET` directives) for A, P03/P04
+  (SPECIAL-NAMES, OBJECT-COMPUTER) and S13 for C, and THREAD-LOCAL-STORAGE
+  and S04 (continuation lines) for B.
 - **THREAD-LOCAL-STORAGE (action 3).** cobol2rust builds one
   single-threaded main program with no CALL, so thread-local storage would
   behave exactly like WORKING-STORAGE today; real semantics need run units
