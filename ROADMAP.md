@@ -3,37 +3,41 @@
 > Goal: a self-contained COBOL→Rust compiler (single Python file, no deps)
 > that compiles a useful subset of COBOL 85/2002 to native Rust binaries.
 
-## Current status: MILESTONES M0-M10 COMPLETE + post-M10 group-item fix + M12 audit follow-up ✅
+## Current status: M12 audit follow-up COMPLETE (PRs #2, #3 merged) -- v0.3.0 ✅
 
-M12 (2026-12-12, issue #1): golden suite **38/38 green**; audit probes
-(`python tools/audit_check.py`, see docs/AUDIT.md) all match GnuCOBOL
-3.1.2 or stop with an error, except the known A11 division gap below;
-fuzz gauntlet seeds 1-800: robustness 800/800, stdout 799/800 (seed 763,
-the known division gap below).
+M12 (2026-12-12/13, issue #1, PR #2 + stacked PR #3): sections,
+PERFORM ... THRU ranges (ret_stack range-end semantics), level-88
+condition names, figurative-constant fills, INSPECT LEADING, group-item
+MOVE/DISPLAY/INITIALIZE + multiple FILLERs (v0.2.1), numeric<->alnum
+MOVE fixes, and *named* REDEFINES / SD / file-SORT rejections that point
+at `crustsmith --compat cobol2rust`.
 
-Last verified: golden suite **33/33 green** (`python run_tests.py`);
-cobsmith fuzz suite **robustness 1600/1600** and **stdout match vs
-GnuCOBOL 1599/1600 (99.94%)** over 1600 random programs, re-verified
-after the group-item/FILLER fix (`python fuzz_differential.py` --
-seeds 1-400: 400/400; 401-800: 399/400; 801-1200: 400/400;
-1201-1600: 399/400 -- the two gaps being the M10 known divergences:
-seed 763 division-boundary precision, seed 1567 out-of-bounds read);
-release
-zip `dist/cobol2rust-0.2.1.zip` smoke-tested from a fresh extract (33/33
-with the GNU toolchain; includes the group-item fix),
-including evalfalse, testafter, thru, countstest, inspecttest, stringtest,
-sizetest (ON/NOT ON SIZE ERROR + MOVE truncation), filetest (FD/OPEN/
-WRITE/READ/AT END/CLOSE roundtrip), extendtest (EXTEND append + GO TO
-inside AT END), rewritetest (I-O + REWRITE replace at idx-1), notendtest
-(NOT AT END clause), endparatest (READ ... AT END <paragraph-name>),
-tabletest (OCCURS 3/4, subscripting, SET/ADD/COMPUTE index arithmetic,
-INITIALIZE, bounds-safe out-of-range writes), divideremtest (DIVIDE
-GIVING/REMAINDER at GIVING scale, overflow-quotient case, aliased
-fields), divprec (division-boundary f64-vs-decimal behavior locked as
-known divergence), edittest (PIC edit symbols
-Z , . $ * + - via runtime __edit_fmt), editmisc (B/+/$/**/trailing sign/
-zero-suppression edges), roundedtest (ROUNDED on COMPUTE + S9v9 signs),
-accepttest (ACCEPT FROM DATE), copytest (COPY expansion).
+Last verified (2026-12-13, this tree, Windows + GnuCOBOL 3.1.2):
+- golden suite **38/38 green** (`python run_tests.py`; CI runs it on
+  ubuntu-latest and windows-latest for every push/PR)
+- audit probes (`python tools/audit_check.py`, docs/AUDIT.md):
+  **39/39 -- 17 MATCH, 21 loud REJECTED, 1 KNOWN-DIFF (A11 division),
+  0 DIFF/RUSTFAIL** vs GnuCOBOL; the probes are the standing regression
+  gate for every audit unlock
+- cobsmith fuzz gauntlet seeds 1-1600: **robustness 1600/1600**,
+  **stdout match vs GnuCOBOL 1598/1600 (99.88%)** -- the two DIFFs are
+  the documented M10 divergences (seed 763 division-boundary precision,
+  seed 1567 out-of-bounds read; decision record below). Re-verified
+  after the M12 review fixes (997ad5a): identical to the pre-fix run,
+  so the fixes are regression-free. (An earlier "1599/1600" headline
+  above was stale -- both known gaps were present, hence 1598.)
+- crustsmith `--compat cobol2rust`: **100/100** generated programs
+  (seeds 424242-424341, `--check` clean) transpile with zero failures
+- release zip `dist/cobol2rust-0.3.0.zip` smoke-tested from a fresh
+  extract; it now also bundles `tools/audit_check.py` + `tests/audit/`
+  so the probe gate travels with the release (the probe oracle still
+  needs GnuCOBOL on PATH)
+
+The golden suite covers arithmetic (ROUNDED, ON SIZE ERROR, DIVIDE
+GIVING/REMAINDER, divprec), tables (OCCURS/subscripting/SET/INITIALIZE),
+file I/O (FD/OPEN/WRITE/READ/REWRITE/EXTEND/AT END), PIC EDIT formatting,
+EVALUATE, PERFORM/GO TO/THRU, level 88, ACCEPT/COPY/INSPECT/STRING --
+`expected/` + `run_tests.py` are authoritative.
 
 All roadmap milestones are checked. The project is COMPLETE per the
 done-criteria in AGENTS.md § When blocked (stretch items documented as

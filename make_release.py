@@ -21,10 +21,12 @@ FILES = [
     "README.md",
     "ROADMAP.md",
     "AGENTS.md",
+    "tools/audit_check.py",
 ]
 DIRS = [
     "examples",
     "expected",
+    "tests/audit",
 ]
 
 
