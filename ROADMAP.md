@@ -419,6 +419,10 @@ architecture change; log blockers at the bottom instead of stopping.
   INSPECT and SET (a group has no single value there); REDEFINES is
   unsupported; differently-shaped group MOVEs are a loud error rather
   than GnuCOBOL's physical byte-overlay (see post-M10 fix)
+- REDEFINES and SD / file-SORT rejections now name the crustsmith
+  `--compat cobol2rust` profile: crustsmith emits a strict subset cobol2rust
+  accepts (no redefines, no level-88, no sort files). Verified 100/100
+  generated compat programs transpile under v0.2.1 and main
 - **Differential vs GnuCOBOL** (`fuzz_differential.py`): robustness
   gauntlet 400/400 green; stdout matches GnuCOBOL on **400/400** random
   cobsmith programs (was ~50% before M9; the former remaining gaps --
