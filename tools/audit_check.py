@@ -20,10 +20,12 @@ Verdicts:
 Usage:
     python tools/audit_check.py              # table on stdout
     python tools/audit_check.py --md         # markdown table
+    python tools/audit_check.py --json       # JSON list (the Pages site reads it)
     python tools/audit_check.py D03 P05      # some probes only
 """
 import argparse
 import glob
+import json
 import os
 import shutil
 import subprocess
@@ -109,6 +111,7 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("ids", nargs="*")
     ap.add_argument("--md", action="store_true")
+    ap.add_argument("--json", action="store_true")
     ap.add_argument("--rustc", default=os.environ.get("COBOL2RUST_RUSTC",
                                                       "rustc"))
     a = ap.parse_args()
@@ -119,7 +122,10 @@ def main():
         paths = [p for p in paths
                  if os.path.splitext(os.path.basename(p))[0] in a.ids]
     rows = [probe(p, a.rustc) for p in paths]
-    if a.md:
+    if a.json:
+        print(json.dumps([{"id": pid, "verdict": v, "note": note, "cobc": gc}
+                          for pid, v, note, gc in rows], indent=1))
+    elif a.md:
         print("| ID | Verdict | cobol2rust | GnuCOBOL |")
         print("|---|---|---|---|")
         for pid, v, note, gc in rows:
