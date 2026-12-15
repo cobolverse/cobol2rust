@@ -93,13 +93,19 @@ TOKRE = re.compile(r"""
 """, re.X)
 
 
+_FREE_DIRECTIVE_RE = re.compile(
+    r">>\s*SOURCE\s+FORMAT\s+(?:IS\s+)?FREE", re.IGNORECASE)
+
+
 def _clean_source(src):
-    out = []
+    # Audit S02: >>SOURCE FORMAT FREE switches off every column-7 rule
+    # (sequence area, debug/page-eject lines, continuation joins), like
+    # GnuCOBOL's free-form mode.  Without the directive we assume fixed
+    # format, which is GnuCOBOL's default.
+    free = _FREE_DIRECTIVE_RE.search(src) is not None
+    joined = []          # [(text, lineno)] after continuation handling
     for lineno, line in enumerate(src.splitlines(), 1):
         l = line
-        # fixed-format: strip sequence-number area (cols 1-6) when present
-        if len(l) >= 7 and l[:6].strip().isdigit() and l[6] != " ":
-            l = l[7:]
         s = l.strip()
         # Comment indicators: fixed format puts '*' in col 7 (the goldens
         # use that form); a bare '*'/'--' at col 1 is the common free form.
@@ -111,7 +117,47 @@ def _clean_source(src):
             ind = len(l) - len(l.lstrip())
             if s.startswith("*>") or ind in (0, 6):
                 continue
-        # strip inline -- comments outside of string literals
+        # Compiler directives (audit S02: >>SOURCE FORMAT FREE, >>EJECT,
+        # ...; audit S11: $SET and friends) are accepted and ignored --
+        # cobol2rust has no vendor-directive processing, and no legal
+        # statement starts with '>>' or '$'.
+        if s.startswith(">>") or s.startswith("$"):
+            continue
+        if not free:
+            seq = (len(l) >= 7
+                   and (l[:6].strip() == "" or l[:6].strip().isdigit()))
+            # Audit S05: debug lines ('D') and page-eject lines ('/') in
+            # column 7 are ignored, like GnuCOBOL outside DEBUG MODE.
+            if seq and l[6] in "D/":
+                continue
+            # Audit S04: fixed-format continuation -- a non-blank column 7
+            # character that is not '0'/'*' and not a letter continues the
+            # previous statement; columns 8+ are appended directly, with no
+            # separator.  A letter marks an ordinary statement: sources put
+            # statements in column 7 (cobsmith output, for one), and
+            # gluing those to the previous line corrupts the program (the
+            # fuzz gauntlet showed 115/200 seeds CR-COMPILE without this
+            # guard).
+            if seq and l[6] not in " 0*" and not l[6].isalpha():
+                cont = l[7:]
+                if joined:
+                    joined[-1] = (joined[-1][0] + cont, joined[-1][1])
+                else:
+                    joined.append((cont, lineno))
+                continue
+            # Sequence-number area (columns 1-6): strip when all six are
+            # digits (audit S04-adjacent; GnuCOBOL accepts sequence-numbered
+            # source).  Stripping six -- not seven -- keeps both digits of a
+            # level number that starts in column 7: '00010001 A' -> '01 A'.
+            if seq and l[:6].strip().isdigit():
+                l = l[6:]
+                s2 = l.strip()
+                if s2.startswith("*") or s2.startswith("--"):
+                    continue
+        joined.append((l, lineno))
+    # strip inline -- comments outside of string literals
+    out = []
+    for l, lineno in joined:
         inq = False
         cut = len(l)
         for j, ch in enumerate(l):
@@ -414,23 +460,33 @@ class Parser:
             self.parse_data_entry(prefix_stack)
 
     def _parse_fd(self):
-        """FD name [RECORDING MODE IS x] [VALUE OF FILE-ID [IS] "path"] ."""
+        """FD name <informational clauses> .
+
+        Accepts and ignores the informational clauses real programs carry
+        (audit F21): BLOCK CONTAINS n [TO m] RECORDS|CHARACTERS, RECORD
+        CONTAINS ..., LABEL RECORDS ARE|IS ..., ORGANIZATION IS ...,
+        ACCESS MODE IS ..., RELATIVE KEY ..., RESERVE n AREA[S], DATA
+        RECORD[S] ARE ..., RECORDING MODE IS x.  VALUE OF FILE-ID is
+        captured because it names the file."""
         self.next()
         fname = self.ident().upper()
-        if self.eat_word("RECORDING"):
-            self.expect_word("MODE")
-            self.eat_word("IS")
-            self.next()                      # recording mode char (ignored)
         path = None
-        if self.at_word("VALUE") or self.at_word("VALUES"):
-            self.next()
-            self.eat_word("OF")
-            self.expect_word("FILE-ID")
-            self.eat_word("IS")
-            t = self.next()
-            if t[0] != "str":
-                raise CobolError(f"line {t[2]}: FILE-ID expects a quoted path")
-            path = t[1]
+        while not self.at_dot():
+            t = self.peek()
+            if t[0] == "eof":
+                raise CobolError(f"line {t[2]}: unterminated FD description")
+            if t[0] == "word" and t[1].upper() in ("VALUE", "VALUES"):
+                self.next()
+                self.eat_word("OF")
+                self.expect_word("FILE-ID")
+                self.eat_word("IS")
+                t = self.next()
+                if t[0] != "str":
+                    raise CobolError(
+                        f"line {t[2]}: FILE-ID expects a quoted path")
+                path = t[1]
+            else:
+                self.next()                  # informational clause: ignored
         self.expect_dot()
         self._pending_fd = {"name": fname, "path": path}
 
@@ -887,15 +943,30 @@ class Parser:
         return node
 
     def parse_term(self):
-        node = self.parse_factor()
+        node = self.parse_power()
         while True:
             t = self.peek()
             if t[0] == "op" and t[1] in "*/":
                 self.next()
-                rhs = self.parse_factor()
+                rhs = self.parse_power()
                 node = {"k": "bin", "op": t[1], "l": node, "r": rhs}
             else:
                 break
+        return node
+
+    def parse_power(self):
+        # ** (audit A12): exponentiation binds tighter than * / and is
+        # right-associative, like COBOL's.  Two adjacent '*' ops form '**'
+        # -- the lexer keeps them as separate ops so PIC '**' edit strings
+        # (WS PIC **9.99) are untouched.
+        node = self.parse_factor()
+        t = self.peek()
+        if (t[0] == "op" and t[1] == "*"
+                and self.peek(1)[0] == "op" and self.peek(1)[1] == "*"):
+            self.next()
+            self.next()
+            node = {"k": "bin", "op": "**", "l": node,
+                    "r": self.parse_power()}
         return node
 
     def parse_factor(self):
@@ -916,9 +987,52 @@ class Parser:
         clauses, ops = [], []
         clauses.append(self.parse_cond_clause())
         while self.at_word("AND") or self.at_word("OR"):
-            ops.append(self.next()[1].upper())
+            conj = self.next()[1].upper()
+            # Abbreviated relation condition (audit K03): after AND/OR,
+            # '<rel-op> operand' or a bare 'operand' repeats the previous
+            # relation with the same left operand -- 'A = 1 OR 3' means
+            # 'A = 1 OR A = 3', 'A > 1 AND < 5' means 'A > 1 AND A < 5'.
+            prev = clauses[-1]
+            if prev["k"] == "cmp" and not self.at_word("NOT"):
+                t = self.peek()
+                if t[0] == "op" and t[1] in ("=", ">", "<", ">=", "<=",
+                                             "<>", "!="):
+                    op = self.next()[1]
+                    clauses.append({"k": "cmp",
+                                    "op": "<>" if op == "!=" else op,
+                                    "l": prev["l"],
+                                    "r": self.parse_expr()})
+                    ops.append(conj)
+                    continue
+                # A relation word (IS / EQUAL / GREATER / ...) or a
+                # comparison op after the operand means a FULL condition
+                # follows ('OR B IS EQUAL TO C'), not an abbreviated one;
+                # only a statement boundary or statement keyword may end
+                # the bare operand ('OR 3.', 'OR 3 STOP-RUN'-style).
+                t1 = self.peek(1)
+                rel_cont = (
+                    t1[0] == "word" and t1[1].upper() in
+                    ("IS", "EQUAL", "GREATER", "LESS", "THAN", "TO", "NOT",
+                     "CONTAINS")) or (
+                    t1[0] == "op" and t1[1] in ("=", ">", "<", ">=", "<=",
+                                                "<>", "!="))
+                if (t[0] in ("num", "word") and not rel_cont
+                        and self._starts_stmt(t1)):
+                    clauses.append({"k": "cmp", "op": prev["op"],
+                                    "l": prev["l"],
+                                    "r": self.parse_expr()})
+                    ops.append(conj)
+                    continue
+            ops.append(conj)
             clauses.append(self.parse_cond_clause())
         return {"k": "cond", "clauses": clauses, "ops": ops}
+
+    def _starts_stmt(self, t):
+        """True when a token can only begin (or end) a statement -- used to
+        recognise the bare operand of an abbreviated relation condition."""
+        if t[0] in ("op", "eof") and t[1] in (".", None):
+            return True
+        return t[0] == "word" and t[1].upper() in STMT_KEYWORDS
 
     def parse_cond_clause(self):
         neg = False
@@ -1869,9 +1983,12 @@ class Parser:
     def st_rewrite(self):
         self.next()
         name = self.ident().upper()
+        frm = None
         if self.eat_word("FROM"):
-            raise CobolError("REWRITE ... FROM is not supported yet")
-        return {"k": "rewrite", "name": name, "frm": None, "closed": False}
+            # REWRITE rec FROM field (audit F17): the field replaces the
+            # record content, padded/truncated to the record size.
+            frm = self.parse_expr()
+        return {"k": "rewrite", "name": name, "frm": frm, "closed": False}
 
     # -- INSPECT -------------------------------------------------------------
     def _inspect_scope(self):
@@ -1898,8 +2015,22 @@ class Parser:
             if self.eat_word("TALLYING"):
                 var = self.parse_item()
                 self.expect_word("FOR")
-                scope = self._inspect_scope()
-                pat = self.parse_item()
+                if self.at_word("CHARACTERS"):
+                    # FOR CHARACTERS [BEFORE|AFTER INITIAL item] (audit
+                    # T07): counts characters; no pattern is required.
+                    self.next()
+                    scope, pat = "characters", None
+                    if self.eat_word("BEFORE"):
+                        self.expect_word("INITIAL")
+                        scope = "characters_before"
+                        pat = self.parse_item()
+                    elif self.eat_word("AFTER"):
+                        self.expect_word("INITIAL")
+                        scope = "characters_after"
+                        pat = self.parse_item()
+                else:
+                    scope = self._inspect_scope()
+                    pat = self.parse_item()
                 clauses.append({"op": "tally", "var": var, "scope": scope,
                                 "pat": pat})
             elif self.at_word("REPLACING"):
@@ -2351,6 +2482,17 @@ class CodeGen:
         if k == "bin":
             lc, lt = self.expr(node["l"])
             rc, rt = self.expr(node["r"])
+            if node["op"] == "**":
+                # COBOL ** (audit A12): computed in f64 -- exact for the
+                # magnitudes real programs use.  Integer results are
+                # truncated, matching GnuCOBOL on integral powers.
+                if lt == "i64":
+                    lc = f"({lc} as f64)"
+                if rt == "i64":
+                    rc = f"({rc} as f64)"
+                if lt == "f64" or rt == "f64":
+                    return f"({lc}.powf({rc}))", "f64"
+                return f"(({lc}).powf({rc})).trunc() as i64", "i64"
             if lt == "f64" and rt == "f64":
                 return f"({lc} {node['op']} {rc})", "f64"
             if "f64" in (lt, rt):
@@ -3308,7 +3450,8 @@ class CodeGen:
                 raise CobolError("INSPECT target must be a PIC X field")
             lines = []
             for cl in s["clauses"]:
-                p = self._inspect_str(cl["pat"])
+                p = (self._inspect_str(cl["pat"])
+                     if cl.get("pat") is not None else '""')
                 if cl["op"] == "replace":
                     r = self._inspect_str(cl["rep"])
                     if cl["scope"] == "all":
@@ -3350,6 +3493,26 @@ class CodeGen:
                         cnt = "({ let __s = &ctx.%s; let __p = %s; %s } " \
                               "as i64)" % (tit["field"], p, self._run_count(
                                   "__s", "__p", cl["scope"] == "leading"))
+                    elif cl["scope"] == "characters":
+                        # FOR CHARACTERS (audit T07): the field length.
+                        cnt = ("ctx.%s.chars().count() as i64"
+                               % tit["field"])
+                    elif cl["scope"] == "characters_before":
+                        # characters before the first INITIAL occurrence;
+                        # the whole field when the pattern is absent.
+                        cnt = ("{ let __s = &ctx.%s; let __p = %s; "
+                               "match __s.find(&__p) { "
+                               "Some(__i) => __i as i64, "
+                               "None => __s.chars().count() as i64 } }"
+                               % (tit["field"], p))
+                    elif cl["scope"] == "characters_after":
+                        # characters after the first INITIAL occurrence;
+                        # zero when the pattern is absent.
+                        cnt = ("{ let __s = &ctx.%s; let __p = %s; "
+                               "match __s.find(&__p) { "
+                               "Some(__i) => (__s.len() - __i - __p.len()) "
+                               "as i64, "
+                               "None => 0 } }" % (tit["field"], p))
                     else:
                         raise CobolError("INSPECT TALLYING FOR FIRST is not "
                                          "COBOL; use ALL or LEADING")
@@ -3466,8 +3629,6 @@ class CodeGen:
                 '}' % (self.rust_str(s["file"]), it["field"], it["len"], ok_t, at_t))
         elif k in ("write", "rewrite"):
             verb = k.upper()
-            if s.get("frm"):
-                raise CobolError(f"{verb} ... FROM is not supported yet")
             if s["name"] in self.p.files:
                 raise CobolError(f"{verb} expects a record name, not file {s['name']}")
             it = self.items_by_name.get(s["name"])
@@ -3492,16 +3653,25 @@ class CodeGen:
                        '        }\n')
             else:
                 act = '        __f.lines.push(__rec.trim_end().to_string());\n'
+            src = 'ctx.%s.clone()' % it["field"]
+            if s.get("frm"):
+                fc, fty = self.expr(s["frm"])
+                if fty != "str":
+                    fc = 'format!("{}", %s)' % fc
+                # REWRITE rec FROM field (audit F17): the field replaces
+                # the record content, padded to the record size (the
+                # take() below truncates).
+                src = 'format!("{:<w$}", %s, w = %d)' % (fc, it["len"])
             lines.append(
                 'match __files.get_mut(%s) {\n'
                 '    Some(__f) if __f.mode != "input" => {\n'
-                '        let __rec = ctx.%s.clone();\n'
+                '        let __rec = %s;\n'
                 '        let __rec = __rec.chars().take(%d).collect::<String>();\n'
                 '%s'
                 '        pc = %d;\n'
                 '    }\n'
                 '    _ => { pc = %d; }\n'
-                '}' % (self.rust_str(fd["name"]), it["field"], it["len"],
+                '}' % (self.rust_str(fd["name"]), src, it["len"],
                        act, ft, ft))
         return lines
 

@@ -336,6 +336,53 @@ two known M10 divergences (763, 1567), no new gaps.
 - Known divergence: arithmetic or DISPLAY on a numeric view holding
   non-numeric bytes. Same decision as seed 1567: not emulated.
 
+### M14 — Corpus unlock: source-format tolerance + audit batch (DONE ✅)
+
+Goal: stop rejecting real-world sources over innocuous formatting or one
+missing clause (the per-corpus audit blockers).
+
+- [x] **Source-format tolerance (S02/S04/S05/S11, sequence numbers).**
+      A `_clean_source` pre-pass mirrors GnuCOBOL's fixed-format reader:
+      columns 1-6 sequence numbers, column-7 `D` debug and `/` page-eject
+      lines, `$` vendor directives (`$SET ...`), and column-7 continuations
+      that join columns 8+ (S04: statement and word continuations, both
+      oracle-verified). `>>SOURCE FORMAT FREE` switches the whole file to
+      free format (S02); cobc 3.1.2 has no such directive, so its semantics
+      are oracle-verified through cobc's `-F` flag. Guard: a letter in
+      column 7 is an ordinary statement (cobsmith-style sources put
+      statements there) -- the fuzz gauntlet caught the first over-eager
+      version (115/200 seeds CR-COMPILE).
+- [x] **A12 `**` exponentiation** -- right-associative, binds tighter than
+      `*`/`/`, f64 `powf` with truncation for integer results. The lexer
+      keeps two adjacent `*` ops separate so PIC `**9.99` edit strings are
+      untouched. Matches cobc: `2**3+10**2 = 0108`, `2**3**2 = 0512`.
+- [x] **T07 INSPECT ... FOR CHARACTERS** -- total byte length plus
+      `BEFORE`/`AFTER INITIAL "x"` (byte index of the first match / the
+      remainder), matching cobc (`02 07` on the probe).
+- [x] **K03 abbreviated relation conditions** -- `IF A = 1 OR 3`,
+      `IF A > 1 AND < 5`, chained `OR 2 OR 9`; a full condition after
+      AND/OR (`OR B IS EQUAL TO C`) is not mistaken for an abbreviated one.
+      All forms match cobc.
+- [x] **F21 FD clauses** -- `BLOCK CONTAINS`, `RECORD CONTAINS`,
+      `LABEL RECORDS ARE`, `VALUE OF FILE-ID`, `RECORDING MODE` are accepted
+      on the FD (file semantics unchanged).
+- [x] **F17 REWRITE ... FROM** -- replaces record content from a field;
+      verified against cobc through an OUTPUT -> I-O -> INPUT session.
+- [x] **P03/P04 ENVIRONMENT DIVISION** -- `OBJECT-COMPUTER`,
+      `SPECIAL-NAMES` (incl. `CURRENCY SIGN IS "$"`) accepted and skipped.
+- [x] Verified: 46/46 goldens (7 new examples -- exponent, inspectchars,
+      abbrevcond, contseq, freefmt, envdiv, fdrewrite -- each oracle-checked
+      against cobc 3.1.2); audit suite 30 MATCH + 1 KNOWN-DIFF (A11),
+      13 REJECTED (all documented deferrals); differential gauntlet
+      (cobsmith) seeds 1-800: 799 match, 800/800 robust; the single DIFF is
+      seed 763, the known division-boundary gap (see below), as before.
+- Deferred (loud errors, never silent miscompiles): S13 literal continued
+  mid-string, M05/N04 `CR`/`DB`/`/` edit characters, B02/D13 `INDEXED BY` +
+  `ASCENDING KEY`, C05 EVALUATE `ALSO`, C18 `EXIT PERFORM [CYCLE]`, F20
+  several 01 records per FD, I01 `CALL`, N09 `COMP-5`, N11 `USAGE INDEX`,
+  T04/T05 UNSTRING/INSPECT delimiter variants, P-NEW-1
+  `THREAD-LOCAL-STORAGE` (no oracle: cobc rejects it too).
+
 ### Known gap: division-boundary precision (seed 763; 1/1200 overall)
 GnuCOBOL evaluates COMPUTE/DIVIDE in truncated high-precision **decimal**
 arithmetic; cobol2rust evaluates in **f64**. When a non-terminating quotient

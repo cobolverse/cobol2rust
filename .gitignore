@@ -11,6 +11,9 @@ dist/
 .rustup/
 rustup-init.exe
 
+# Test-run data files (examples/probes create these in cwd)
+*.dat
+
 # Sandbox / tool scratch
 .unsloth_sandbox
 .unsloth_tool_output/
