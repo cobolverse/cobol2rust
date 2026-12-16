@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cobol2rust: COBOL in, Rust out</title>
+<meta name="description" content="A COBOL to Rust compiler in one Python file, with no dependencies. Try it in your browser: paste COBOL, get Rust.">
+<meta property="og:title" content="cobol2rust: COBOL in, Rust out">
+<meta property="og:description" content="A COBOL to Rust compiler in one Python file. Try it in your browser.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%2314161a'/><path d='M7 11h7M7 16h5M7 21h7' stroke='%2350fa7b' stroke-width='2.4' stroke-linecap='round'/><path d='M17 16h8m-3-3 3 3-3 3' stroke='%23f74c00' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="nav">
+  <a class="brand" href="#top"><span class="g">cobol</span><span class="arrow">2</span><span class="r">rust</span></a>
+  <nav>
+    <a href="#playground">Playground</a>
+    <a href="#examples">Examples</a>
+    <a href="#how">How it works</a>
+    <a href="#coverage">Coverage</a>
+    <a href="#start">Get started</a>
+    <a class="gh" href="https://github.com/iladin/cobol2rust">GitHub</a>
+  </nav>
+</header>
+
+<main id="top">
+<section class="hero">
+  <div class="hero-text">
+    <p class="kicker">A COBOL compiler in one Python file</p>
+    <h1><span class="g">COBOL</span> in.<br><span class="r">Rust</span> out.</h1>
+    <p class="lede">cobol2rust turns batch COBOL into a single Rust program that <code>rustc</code>
+      compiles to a native binary. It is about <b data-stat="compiler_lines">4,000</b> lines of Python with
+      no dependencies, and every example below was compiled, run and checked by CI on this commit.</p>
+    <div class="cta">
+      <a class="btn primary" href="#playground">Try it in your browser</a>
+      <a class="btn" href="https://github.com/iladin/cobol2rust">View the source</a>
+    </div>
+  </div>
+  <div class="hero-demo" aria-label="hello.cbl, the Rust it becomes, and its output">
+    <div class="pane cobol"><div class="pane-h"><span class="dot"></span>hello.cbl</div><pre id="hero-cobol"></pre></div>
+    <div class="pane rust"><div class="pane-h"><span class="dot"></span>hello.rs <span class="muted">(the program's part)</span></div><pre id="hero-rust"></pre></div>
+    <div class="pane term"><div class="pane-h"><span class="dot"></span>shell</div><pre id="hero-term"></pre></div>
+  </div>
+</section>
+
+<section class="stats" id="stats" aria-label="Measured on this build">
+  <div class="stat"><b data-stat="version">–</b><span>version</span></div>
+  <div class="stat"><b data-stat="golden">–</b><span>examples pass their golden output</span></div>
+  <div class="stat"><b data-stat="gnucobol">–</b><span>examples print exactly what GnuCOBOL prints</span></div>
+  <div class="stat"><b data-stat="probes">–</b><span>audit probes: no silent wrong answers</span></div>
+  <div class="stat"><b data-stat="deps">0</b><span>third-party dependencies</span></div>
+</section>
+
+<section id="playground" class="section">
+  <div class="section-h">
+    <h2>Playground</h2>
+    <p>The real compiler, running in your browser on <a href="https://pyodide.org">Pyodide</a> (CPython compiled to
+      WebAssembly). Nothing is sent to a server. The first translation downloads Python, about 10 MB, once.</p>
+  </div>
+  <div class="pg">
+    <div class="pg-bar">
+      <label>Start from <select id="pg-pick"></select></label>
+      <span class="spacer"></span>
+      <span id="pg-status" class="muted" role="status">Python loads on first use.</span>
+      <button id="pg-go" class="btn primary small" title="Ctrl+Enter">Translate</button>
+    </div>
+    <div class="pg-panes">
+      <div class="pane cobol">
+        <div class="pane-h"><span class="dot"></span>program.cbl <span class="muted">fixed format: code starts in column 8</span></div>
+        <div class="editor"><pre class="hl" aria-hidden="true"><code id="pg-hl"></code></pre><textarea id="pg-src" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="COBOL source"></textarea></div>
+      </div>
+      <div class="pane rust">
+        <div class="pane-h"><span class="dot"></span><span id="pg-out-name">program.rs</span>
+          <span class="spacer"></span>
+          <label class="tog"><input type="checkbox" id="pg-prelude"> runtime helpers</label>
+          <button class="btn tiny" id="pg-copy" disabled>Copy</button>
+          <button class="btn tiny" id="pg-dl" disabled>Download</button>
+          <button class="btn tiny" id="pg-play" disabled title="Copies the Rust, then opens play.rust-lang.org: paste and press Run">Run on Rust Playground</button>
+        </div>
+        <pre id="pg-out" class="out"><span class="muted">Press Translate (or Ctrl+Enter) to see the Rust.</span></pre>
+      </div>
+    </div>
+    <p class="hint">To run it yourself: <code>rustc -O program.rs &amp;&amp; ./program</code>. COPY members from the examples
+      (<code>CUSTREC</code>) are available here too.</p>
+  </div>
+</section>
+
+<section id="examples" class="section">
+  <div class="section-h">
+    <h2>Examples, checked on every build</h2>
+    <p>Each one is the golden suite's own program. The Rust shown is what this commit generates, the output is what that
+      Rust printed after <code>rustc -O</code>, and the GnuCOBOL line says what <code>cobc -x</code> made of the same source.</p>
+  </div>
+  <div class="ex">
+    <aside class="ex-list" id="ex-list" aria-label="Examples"></aside>
+    <div class="ex-main">
+      <div class="ex-head">
+        <div><h3 id="ex-title"></h3><div id="ex-badges" class="badges"></div></div>
+        <button class="btn small" id="ex-try">Open in playground</button>
+      </div>
+      <div class="tabs" role="tablist">
+        <button role="tab" data-tab="cobol" aria-selected="true">COBOL</button>
+        <button role="tab" data-tab="rust">Rust</button>
+        <button role="tab" data-tab="output">Output</button>
+        <button role="tab" data-tab="side">Side by side</button>
+      </div>
+      <div id="ex-body" class="ex-body"></div>
+    </div>
+  </div>
+</section>
+
+<section id="how" class="section">
+  <div class="section-h">
+    <h2>How it works</h2>
+    <p>One pass to parse, one to number every statement, one to write Rust. There is no runtime library to link: the few
+      helpers a program needs are written into its own <code>.rs</code> file.</p>
+  </div>
+  <ol class="pipe">
+    <li><b>.cbl</b><span>fixed-format COBOL, COPY members expanded as text</span></li>
+    <li><b>Parser</b><span>DATA DIVISION to typed fields; each verb has its own <code>st_*</code> handler, and EVALUATE desugars to IF</span></li>
+    <li><b>CodeGen</b><span>every statement becomes a numbered step of one state machine</span></li>
+    <li><b>.rs</b><span>one file: a <code>__Ctx</code> struct for WORKING-STORAGE and a <code>match pc</code> loop</span></li>
+    <li><b>rustc -O</b><span>a native binary, on any platform Rust targets</span></li>
+  </ol>
+  <div class="how-grid">
+    <div class="how-text">
+      <h3>Why a state machine?</h3>
+      <p>COBOL control flow does not nest. <code>GO TO</code> can leave a paragraph that is in the middle of a
+        <code>PERFORM ... THRU</code>, and a paragraph's end returns only if it is the end of the range that is running.
+        Rust's <code>loop</code> and <code>if</code> can't say that, so cobol2rust doesn't use them for COBOL control flow.
+        Each statement is an arm of <code>match pc</code>, a jump is <code>pc = N</code>, and PERFORM pushes a return
+        address and the range's end label onto <code>ret_stack</code>.</p>
+      <p>Numbers keep COBOL's meaning: <code>PIC 9(3)V99</code> holds 123.45 as the integer 12345, truncation and
+        <code>ROUNDED</code> follow the picture, and a record that uses REDEFINES gets a byte image with zoned and
+        packed (COMP-3) encodings that match GnuCOBOL's, so its views agree byte for byte.</p>
+      <p>Anything outside the subset stops with an error that names it. The <a href="#coverage">audit probes</a> check
+        that this is true: a probe that compiles but prints the wrong thing fails CI.</p>
+    </div>
+    <div class="how-code">
+      <div class="pane cobol"><div class="pane-h"><span class="dot"></span>goto.cbl</div><pre id="how-cobol"></pre></div>
+      <div class="pane rust"><div class="pane-h"><span class="dot"></span>goto.rs, the dispatch loop</div><pre id="how-rust"></pre></div>
+    </div>
+  </div>
+</section>
+
+<section id="coverage" class="section">
+  <div class="section-h">
+    <h2>Coverage</h2>
+    <p>What the compiler accepts today, and how it fares on the probes of the 2026-12-11 COBOL feature audit. Each probe
+      is a small program run through cobol2rust and through GnuCOBOL; the verdicts below are from this build.</p>
+  </div>
+  <div class="subset" id="subset"></div>
+  <h3 class="sub-h">Audit probes against GnuCOBOL</h3>
+  <div class="legend">
+    <button class="chip on" data-f="all">All</button>
+    <button class="chip v-MATCH" data-f="MATCH">MATCH: same output as GnuCOBOL</button>
+    <button class="chip v-REJECTED" data-f="REJECTED">REJECTED: a loud, named error</button>
+    <button class="chip v-KNOWN-DIFF" data-f="KNOWN-DIFF">KNOWN-DIFF: tracked in the roadmap</button>
+  </div>
+  <div class="tbl-wrap"><table class="audit" id="audit">
+    <thead><tr><th>Probe</th><th>Feature</th><th>This build</th><th>Notes</th></tr></thead><tbody></tbody>
+  </table></div>
+  <p class="hint">A DIFF (runs, prints something else) or RUSTFAIL (emits Rust that does not compile) fails the build,
+    so neither can appear here. Source: <a href="https://github.com/iladin/cobol2rust/blob/main/docs/AUDIT.md">docs/AUDIT.md</a>
+    and <a href="https://github.com/iladin/cobol2rust/tree/main/tests/audit">tests/audit/</a>.</p>
+</section>
+
+<section id="start" class="section">
+  <div class="section-h"><h2>Get started</h2><p>Python 3.10 or later and a Rust toolchain. That's the whole list.</p></div>
+  <div class="start-grid">
+    <div class="pane term"><div class="pane-h"><span class="dot"></span>translate, then compile</div><pre>$ git clone https://github.com/iladin/cobol2rust
+$ cd cobol2rust
+$ python cobol2rust.py examples/hello.cbl -o build/hello.rs
+compiled examples/hello.cbl -> build/hello.rs  (program HELLO)
+$ rustc -O build/hello.rs -o build/hello && build/hello
+Hello, World!</pre></div>
+    <div class="pane term"><div class="pane-h"><span class="dot"></span>or in one step, and the tests</div><pre>$ python cobol2rust.py examples/payroll.cbl --run
+$ python run_tests.py            <span class="muted"># the golden suite</span>
+$ python tools/audit_check.py    <span class="muted"># the audit probes, needs cobc</span>
+$ python tools/build_site.py     <span class="muted"># this site, into build/site</span></pre></div>
+  </div>
+</section>
+
+<section id="family" class="section">
+  <div class="section-h"><h2>Part of a COBOL toolbox</h2>
+    <p>cobol2rust is tested by, and tests, its neighbours.</p></div>
+  <div class="family">
+    <a href="https://github.com/iladin/crustsmith"><b>crustsmith</b><span>Random COBOL programs for differential fuzzing. <code>--compat cobol2rust</code> emits only what this compiler accepts.</span></a>
+    <a href="https://github.com/iladin/cobsmith"><b>cobsmith</b><span>The Python generator behind cobol2rust's 1,600-seed fuzz gauntlet against GnuCOBOL.</span></a>
+    <a href="https://github.com/iladin/ferrobol"><b>ferrobol</b><span>A COBOL compiler written in Rust.</span></a>
+    <a href="https://github.com/iladin/cobolc"><b>cobolc</b><span>The other direction: a C compiler written in COBOL. It runs DOOM.</span></a>
+    <a href="https://github.com/iladin/couple-relay"><b>couple-relay</b><span>A COBOL MCP server built on gcobol.</span></a>
+    <a href="https://iladin.github.io/Awesome-COBOL/"><b>Awesome COBOL</b><span>A curated list of COBOL compilers, tools and learning material.</span></a>
+  </div>
+</section>
+</main>
+
+<footer>
+  <p>Built by <code>tools/build_site.py</code> from commit <a id="f-commit" href="https://github.com/iladin/cobol2rust">–</a>
+    on <span id="f-date">–</span> with <span id="f-tools">–</span>.</p>
+  <p class="muted">cobol2rust compiles a useful subset of COBOL 85. It is not a mainframe: no CICS, no DB2, no dynamic CALL (yet).</p>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

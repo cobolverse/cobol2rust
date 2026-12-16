@@ -4,6 +4,9 @@ A self-contained **COBOL → Rust compiler** in a single Python file (3.10+,
 zero third-party dependencies). Compiles a useful subset of COBOL 85 to a
 Rust program, which you then compile to a native binary with `rustc`.
 
+**Website and in-browser playground: <https://iladin.github.io/cobol2rust/>**
+(paste COBOL, get Rust; the compiler runs in your browser on Pyodide).
+
 ```console
 $ python cobol2rust.py examples/hello.cbl -o build/hello.rs
 compiled examples/hello.cbl -> build/hello.rs  (program HELLO)
@@ -72,6 +75,16 @@ python run_tests.py --regen    # rewrite expected/*.txt after eyeballing output
 Goldens live in `expected/`. A status of `NEW` means "no golden yet" and
 counts as a failure until regenerated.
 
+## Website
+
+`site/` is the GitHub Pages site. `python tools/build_site.py` builds it into
+`build/site/`: it translates every example, compiles and runs the Rust,
+runs GnuCOBOL on the same sources and the audit probes (when `rustc` and
+`cobc` are on PATH), and writes what it measured to `data/site.json`, so
+the site states nothing CI did not check. `.github/workflows/pages.yml`
+runs it with `--strict` on every pull request and deploys from `main`.
+Preview: `python -m http.server -d build/site`.
+
 ## Layout
 
 ```
@@ -80,6 +93,7 @@ run_tests.py     golden-file harness
 examples/        sample programs, one feature area each
 examples/copy/   COPY members (subdir so they aren't globbed as tests)
 expected/        golden stdout per example
+site/            the Pages site (tools/build_site.py builds it into build/site/)
 ROADMAP.md       milestones & status
 AGENTS.md        maintainer notes, codegen patterns, known pitfalls
 ```

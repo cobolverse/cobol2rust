@@ -123,6 +123,16 @@ change, and keep the robustness gauntlet green.
 cobol2rust and `cobc -x` and compares stdout (docs/AUDIT.md has the table).
 A DIFF is a silently wrong result: fix it or make it a loud error.
 
+## Pages site
+
+`site/` (static HTML/CSS/JS) plus `tools/build_site.py`, which writes
+`build/site/data/site.json` from a real build: generated Rust, rustc
+output, GnuCOBOL's verdict per example, `audit_check.py --json`. Never
+type a number into the page; add it to site.json. The playground runs
+`site/playground.py` + `cobol2rust.py` in Pyodide, so the compiler must
+keep importing cleanly with only the stdlib (no top-level subprocess
+calls). New example? Give it a title and group in `site/examples.json`.
+
 ## PERFORM ranges
 
 `ret_stack` holds `(return pc, end label of the range's last paragraph)`.
