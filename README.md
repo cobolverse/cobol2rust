@@ -32,11 +32,31 @@ $ python cobol2rust.py prog.cbl --run --rustc "rustup run stable rustc"   # cust
 | `--emit-rs` | write the `.rs` and stop (the default; explicit form) |
 | `--run` | after emitting, compile with rustc and run the program |
 | `--rustc CMD` | rustc command line for `--run` (default `$COBOL2RUST_RUSTC` or `rustc`; whitespace-split, so wrapper commands work) |
+| `--parser auto\|cobfront\|legacy` | front end (default `$COBOL2RUST_PARSER` or `auto`: cobfront when it is installed, else the built-in parser) |
 | `--version` | print version |
 
-`COPY` members are resolved relative to the source file's directory,
-the source directory, or `copy/` / `copylib/` subdirectories (`.cbl`/`.cob`,
-recursive, depth 8).
+### Front end: cobfront
+
+cobol2rust reads COBOL with [cobfront](https://github.com/iladin/cobfront),
+the COBOL parser it shares with ferrobol and crustsmith (source formats,
+`COPY ... REPLACING`, `REPLACE`, the whole grammar), checked token for token
+against `cobc -E`. cobol2rust.py runs `cobfront parse --ext cobol2rust` and
+turns its JSON AST into its own (`CobfrontParser`); Python stays stdlib-only.
+`--ext cobol2rust` turns on cobol2rust's own syntax (`--` comments, `!=`,
+`WHEN a ALSO b`, `AT END para`, `SEARCH ... WHERE`, lines past column 72).
+
+```
+tools/get-cobfront.sh          # clone + build the pinned commit (tools/cobfront.rev) into build/cobfront
+```
+
+cobol2rust.py looks for it in `$COBOL2RUST_COBFRONT`, on `PATH`, in
+`build/cobfront/`, then in a `../cobfront` checkout. Without it, the
+built-in parser (`--parser legacy`) still works: it reads every example and
+generates the same Rust, but rejects free format, continuation lines, `D`
+lines, abbreviated conditions and `REPLACING` (docs/AUDIT.md).
+
+COPY members are found in `copy/`, the source directory, and `copylib/`
+(`.cbl`/`.cob`, and with cobfront `.cpy` too).
 
 ## Supported subset
 
@@ -83,6 +103,9 @@ runs GnuCOBOL on the same sources and the audit probes (when `rustc` and
 `cobc` are on PATH), and writes what it measured to `data/site.json`, so
 the site states nothing CI did not check. `.github/workflows/pages.yml`
 runs it with `--strict` on every pull request and deploys from `main`.
+The playground runs cobol2rust.py in Pyodide and cobfront's WebAssembly
+build (`tools/get-cobfront.sh --wasm`) as its front end, so the browser
+reads COBOL exactly as the command line does.
 Preview: `python -m http.server -d build/site`.
 
 ## Layout

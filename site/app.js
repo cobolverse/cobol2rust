@@ -132,6 +132,31 @@ function hero() {
 // ---------- playground ----------
 
 let py = null, pyLoading = null, lastRust = "", lastName = "program";
+let cobfront = null;  // cobfront's WebAssembly build: COBOL -> JSON AST
+
+// cobfront (github.com/iladin/cobfront) is the COBOL front end that the
+// command line uses too: it reads the source, COPY and all, and Python gets
+// its JSON. One request in, one reply out, over linear memory.
+async function loadCobfront(url) {
+  const imports = { env: { now_us: () => performance.now() * 1000 } };
+  const buf = await fetch(url).then((r) => { if (!r.ok) throw new Error(url + ": HTTP " + r.status); return r.arrayBuffer(); });
+  const e = (await WebAssembly.instantiate(buf, imports)).instance.exports;
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  return (req) => {
+    const bytes = enc.encode(JSON.stringify(req));
+    const p = e.cf_alloc(bytes.length);
+    new Uint8Array(e.memory.buffer, p, bytes.length).set(bytes);
+    e.cf_run(p, bytes.length);
+    return dec.decode(new Uint8Array(e.memory.buffer, e.cf_out_ptr(), e.cf_out_len()));
+  };
+}
+
+// COPY CUSTREC finds the member "CUSTREC.cbl"
+function copybooks(copies) {
+  const out = {};
+  for (const [name, text] of Object.entries(copies || {})) out[name.replace(/\.(cpy|cbl|cob)$/i, "")] = text;
+  return out;
+}
 
 function loadScript(src) {
   return new Promise((ok, fail) => {
@@ -154,6 +179,10 @@ async function ensurePy() {
     p.FS.writeFile("/c2r/cobol2rust.py", c2r);
     p.FS.writeFile("/c2r/playground.py", glue);
     p.runPython("import sys\nsys.path.insert(0, '/c2r')\nimport playground");
+    if (DATA.cobfront) {
+      status("Loading cobfront…");
+      cobfront = await loadCobfront("py/cobfront.wasm");
+    }
     py = p;
     return p;
   })();
@@ -180,7 +209,9 @@ async function translate() {
     const t0 = performance.now();
     p.globals.set("SRC", src);
     p.globals.set("COPIES", p.toPy(DATA.copies));
-    const r = JSON.parse(p.runPython("import json, playground\njson.dumps(playground.translate(SRC, COPIES))"));
+    p.globals.set("AST", cobfront ? cobfront({ source: src, path: "playground.cbl", ext: "cobol2rust",
+                                               copybooks: copybooks(DATA.copies) }) : null);
+    const r = JSON.parse(p.runPython("import json, playground\njson.dumps(playground.translate(SRC, COPIES, AST))"));
     const ms = Math.round(performance.now() - t0);
     if (!r.ok) {
       lastRust = "";

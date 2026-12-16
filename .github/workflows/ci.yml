@@ -19,5 +19,14 @@ jobs:
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
-      - name: Compile + run every example, diff against goldens
+      - name: Build cobfront (the shared COBOL front end) at tools/cobfront.rev
+        shell: bash
+        run: tools/get-cobfront.sh
+      - name: Compile + run every example, diff against goldens (cobfront)
         run: python run_tests.py
+        env:
+          COBOL2RUST_PARSER: cobfront
+      - name: The same with the built-in parser (the fallback without cobfront)
+        run: python run_tests.py
+        env:
+          COBOL2RUST_PARSER: legacy

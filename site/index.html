@@ -55,7 +55,8 @@
   <div class="section-h">
     <h2>Playground</h2>
     <p>The real compiler, running in your browser on <a href="https://pyodide.org">Pyodide</a> (CPython compiled to
-      WebAssembly). Nothing is sent to a server. The first translation downloads Python, about 10 MB, once.</p>
+      WebAssembly), with <a href="https://github.com/iladin/cobfront">cobfront</a>, the shared COBOL parser, as WebAssembly
+      in front of it. Nothing is sent to a server. The first translation downloads Python, about 10 MB, once.</p>
   </div>
   <div class="pg">
     <div class="pg-bar">
@@ -166,10 +167,11 @@
 </section>
 
 <section id="start" class="section">
-  <div class="section-h"><h2>Get started</h2><p>Python 3.10 or later and a Rust toolchain. That's the whole list.</p></div>
+  <div class="section-h"><h2>Get started</h2><p>Python 3.10 or later and a Rust toolchain. That's the whole list (git and cargo build cobfront, the parser).</p></div>
   <div class="start-grid">
     <div class="pane term"><div class="pane-h"><span class="dot"></span>translate, then compile</div><pre>$ git clone https://github.com/iladin/cobol2rust
 $ cd cobol2rust
+$ tools/get-cobfront.sh       <span class="muted"># the COBOL parser (optional)</span>
 $ python cobol2rust.py examples/hello.cbl -o build/hello.rs
 compiled examples/hello.cbl -> build/hello.rs  (program HELLO)
 $ rustc -O build/hello.rs -o build/hello && build/hello

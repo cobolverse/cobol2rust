@@ -11,7 +11,9 @@ The site's numbers are measured, not typed. This script:
     too, and runs tools/audit_check.py --json for the feature matrix,
   * smoke-tests the browser playground's glue (site/playground.py) in
     CPython, so a playground that cannot translate hello.cbl fails CI,
-  * writes build/site/data/site.json and copies site/ and cobol2rust.py.
+  * writes build/site/data/site.json and copies site/ and cobol2rust.py,
+    and cobfront's WebAssembly build (tools/get-cobfront.sh --wasm) for the
+    playground: the same front end as the command line.
 
 Usage:
     python tools/build_site.py            # everything the PATH allows
@@ -80,8 +82,7 @@ def example(name, meta, rustc, cobc, copies):
     src = read(cbl)
     title, group = meta.get(name, [name, "Other"])
     t0 = time.perf_counter()
-    rust, prog = cobol2rust.compile_file(
-        cobol2rust.expand_copies(src, EX), name)
+    rust, prog = cobol2rust.compile_path(cbl)
     ms = (time.perf_counter() - t0) * 1000
     prelude, own = split_rust(rust)
     want = read(os.path.join(EXP, name + ".txt"))
@@ -206,6 +207,15 @@ def main():
     cobc = None if a.fast or not shutil.which("cobc") else "cobc"
     if a.strict and not (rustc and cobc):
         sys.exit("build_site: --strict needs rustc and cobc on PATH")
+    cf_exe = cobol2rust.find_cobfront()
+    cf_wasm = os.environ.get("COBFRONT_WASM") or os.path.join(
+        ROOT, "build", "cobfront", "web", "wasm", "target",
+        "wasm32-unknown-unknown", "release", "cobfront_web.wasm")
+    if not os.path.isfile(cf_wasm):
+        cf_wasm = None
+    if a.strict and not (cf_exe and cf_wasm):
+        sys.exit("build_site: --strict needs cobfront and its WebAssembly "
+                 "build: run tools/get-cobfront.sh --wasm")
 
     meta = json.loads(read(os.path.join(SITE_SRC, "examples.json")))
     copies = {f: read(os.path.join(EX, "copy", f))
@@ -221,6 +231,15 @@ def main():
     if not smoke["ok"]:
         sys.exit("build_site: playground COPY smoke test failed: %r"
                  % smoke["error"])
+
+    if cf_exe:
+        # the browser hands cobfront's JSON to the same function
+        hello = os.path.join(EX, "hello.cbl")
+        ast = json.dumps(cobol2rust.cobfront_json(hello, cf_exe))
+        smoke = playground.translate(read(hello), None, ast)
+        if not smoke["ok"] or "Hello, World!" not in smoke["rust"]:
+            sys.exit("build_site: playground.translate(hello.cbl, ast) "
+                     "failed: %r" % smoke["error"])
 
     names = sorted(f[:-4] for f in os.listdir(EX) if f.endswith(".cbl"))
     order = [k for k in meta if not k.startswith("_")]
@@ -270,6 +289,8 @@ def main():
         "stats": stats,
         "subset": supported_subset(),
         "audit": au,
+        "cobfront": bool(cf_wasm),
+        "front_end": "cobfront" if cf_exe else "built-in parser",
         "copies": copies,
         "prelude": split_rust(cobol2rust.compile_file(
             read(os.path.join(EX, "hello.cbl")))[0])[0],
@@ -284,6 +305,8 @@ def main():
     os.makedirs(os.path.join(OUT, "py"))
     shutil.copy(os.path.join(ROOT, "cobol2rust.py"), os.path.join(OUT, "py"))
     shutil.move(os.path.join(OUT, "playground.py"), os.path.join(OUT, "py"))
+    if cf_wasm:
+        shutil.copy(cf_wasm, os.path.join(OUT, "py", "cobfront.wasm"))
     with open(os.path.join(OUT, "data", "site.json"), "w") as f:
         json.dump(data, f, separators=(",", ":"))
     with open(os.path.join(OUT, ".nojekyll"), "w"):
