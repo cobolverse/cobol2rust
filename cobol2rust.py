@@ -2085,6 +2085,1090 @@ class Parser:
 # Code generation
 # --------------------------------------------------------------------------
 
+# --------------------------------------------------------------------------
+# cobfront front end
+# --------------------------------------------------------------------------
+#
+# cobfront (https://github.com/iladin/cobfront) is the COBOL parser shared
+# with ferrobol and crustsmith: source formats, COPY/REPLACE and a parser,
+# in Rust. `cobfront parse --compact --ext cobol2rust FILE` prints the AST as
+# JSON, with cobol2rust's own syntax switched on (`--`/`!=`, WHEN a ALSO b,
+# AT END para, SEARCH ... WHERE, COUNT IN after the receivers...).
+# CobfrontParser turns that AST into exactly what Parser produces (items,
+# conds, files, paragraphs of statement dicts), so CodeGen doesn't know
+# which front end ran. Anything outside cobol2rust's subset is a
+# CobolError naming the line, as it was with Parser.
+
+COBFRONT_ENV = "COBOL2RUST_COBFRONT"
+
+
+def find_cobfront():
+    """The cobfront executable: $COBOL2RUST_COBFRONT, `cobfront` on PATH,
+    the one tools/get-cobfront.sh builds, or a cobfront checkout built next
+    to this one. None if there is none."""
+    import shutil
+    exe = os.environ.get(COBFRONT_ENV)
+    if exe:
+        return exe
+    exe = shutil.which("cobfront")
+    if exe:
+        return exe
+    here = os.path.dirname(os.path.abspath(__file__))
+    for rel in ("build/cobfront/target/release/cobfront",   # get-cobfront.sh
+                "../cobfront/target/release/cobfront",
+                "../cobfront/target/debug/cobfront"):
+        p = os.path.normpath(os.path.join(here, rel))
+        for cand in (p, p + ".exe"):
+            if os.path.isfile(cand):
+                return cand
+    return None
+
+
+def cobfront_json(path, exe):
+    """Run cobfront on a source file; returns the parsed JSON."""
+    import json
+    base = os.path.dirname(os.path.abspath(path))
+    cmd = [exe, "parse", "--compact", "--ext", "cobol2rust"]
+    # COPY members: <dir>/copy, <dir>, <dir>/copylib (Parser's search path)
+    for sub in ("copy", "copylib"):
+        cmd += ["-I", os.path.join(base, sub)]
+    r = subprocess.run(cmd + [path], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    if not r.stdout.strip():
+        raise CobolError(f"cobfront failed: {r.stderr.strip()}")
+    return json.loads(r.stdout)
+
+
+_REL = {"Eq": "=", "Ne": "<>", "Lt": "<", "Le": "<=", "Gt": ">", "Ge": ">="}
+_NEG_REL = {"=": "<>", "<>": "=", ">": "<=", "<": ">=", ">=": "<", "<=": ">"}
+_TRUE = {"k": "num", "v": 1, "dec": 0}
+
+
+class CobfrontParser:
+    """Parser's output, built from cobfront's AST."""
+
+    def __init__(self, doc):
+        self.items = []
+        self.paragraphs = []
+        self.files = {}
+        self.program = None
+        self.conds = {}
+        self._filler_seq = 0
+        errs = [d for d in doc.get("diagnostics", [])
+                if d.get("severity") == "error"]
+        if errs:
+            files = doc.get("files") or ["?"]
+            msgs = []
+            for d in errs:
+                p = d["pos"]
+                f = files[p["file"]] if p["file"] < len(files) else "?"
+                msgs.append(f"{f}:{p['line']}: {d['message']}")
+            raise CobolError("; ".join(msgs))
+        progs = doc.get("programs", [])
+        if len(progs) != 1 or progs[0].get("nested"):
+            raise CobolError("one program per source file is supported "
+                             "(nested and multiple programs are not)")
+        self._doc = doc
+
+    # -- helpers -------------------------------------------------------------
+    @staticmethod
+    def _line(node):
+        p = node.get("pos") if isinstance(node, dict) else None
+        return p["line"] if p else "?"
+
+    def err(self, line, msg):
+        return CobolError(f"line {line}: {msg}")
+
+    # -- whole program -------------------------------------------------------
+    def parse_program(self):
+        prog = self._doc["programs"][0]
+        self.program = prog["name"]
+        self._data(prog)
+        pd = prog.get("procedure")
+        if pd is None:
+            raise CobolError("PROCEDURE DIVISION is missing")
+        if pd.get("using"):
+            raise self.err(self._line(pd), "PROCEDURE DIVISION USING is not "
+                           "supported (cobol2rust builds main programs)")
+        if pd.get("declaratives"):
+            raise self.err(self._line(pd), "DECLARATIVES are not supported "
+                           "(audit P06)")
+        self._procedure(pd)
+        if not self.paragraphs:
+            self.paragraphs.append({"name": None, "body": [], "sec": None})
+        return self
+
+    # -- DATA DIVISION -------------------------------------------------------
+    def _data(self, prog):
+        d = prog["data"]
+        if d.get("linkage"):
+            raise self.err(self._line(d["linkage"][0]),
+                           "LINKAGE SECTION is not supported")
+        if d.get("screen"):
+            raise self.err(self._line(d["screen"][0]),
+                           "SCREEN SECTION is not supported")
+        for name, _ in d.get("other_sections", []):
+            raise CobolError(f"{name} SECTION is not supported")
+        # sections in source order (a section's place is its first entry's)
+        segs = []
+        for fd in d.get("files", []):
+            segs.append((fd["pos"], "fd", fd))
+        for key in ("working_storage", "local_storage"):
+            its = d.get(key) or []
+            if its:
+                segs.append((its[0]["pos"], "items", its))
+        segs.sort(key=lambda s: (s[0]["file"] != 0, s[0]["line"],
+                                 s[0]["col"]))
+        for _, kind, x in segs:
+            if kind == "fd":
+                self._fd(x)
+            else:
+                for it in x:
+                    self._entry(it, [], None)
+
+    def _fd(self, fd):
+        if fd.get("sort"):
+            raise self.err(
+                self._line(fd), "SD (sort-file) records and file-based "
+                "SORT ... USING/GIVING are not supported in v1 (see the "
+                "ROADMAP non-goals); to generate programs cobol2rust "
+                "accepts, use crustsmith --compat cobol2rust")
+        path = None
+        for o in fd.get("other", []):
+            m = re.match(r'VALUES? (?:OF )?FILE-ID (?:IS )?"(.*)"$', o)
+            if m:
+                path = m.group(1)
+            elif o.startswith("VALUE"):
+                raise self.err(self._line(fd),
+                               "FILE-ID expects a quoted path")
+            else:
+                raise self.err(self._line(fd),
+                               f"FD clause {o} is not supported")
+        recs = fd.get("records", [])
+        if not recs:
+            raise self.err(self._line(fd), f"FD {fd['name']} has no record "
+                           "description")
+        if len(recs) > 1:
+            raise self.err(
+                self._line(recs[1]), f"FD {fd['name']} has more than one "
+                "record description; record areas that share storage are "
+                "not supported yet (audit F20)")
+        rec = self._entry(recs[0], [], None)
+        self.files[fd["name"]] = {
+            "name": fd["name"], "rec": rec,
+            "path": path if path is not None else fd["name"].lower() + ".dat"}
+
+    def _entry(self, it, parents, parent_item):
+        """One data entry and its subordinates, appended in order."""
+        level = it["level"]
+        line = self._line(it)
+        if level == 88:
+            self._entry_88(it, parent_item)
+            return None
+        if level == 66 or it.get("renames"):
+            raise self.err(line, "level 66 RENAMES is not supported")
+        name = it.get("name")
+        is_filler = name is None or name == "FILLER"
+        if is_filler:
+            self._filler_seq += 1
+            name = "FILLER-%03d" % self._filler_seq
+        for flag, what in (("justified", "JUSTIFIED"),
+                           ("blank_when_zero", "BLANK WHEN ZERO"),
+                           ("synchronized", "SYNCHRONIZED"),
+                           ("external", "EXTERNAL"), ("global", "GLOBAL"),
+                           ("based", "BASED")):
+            if it.get(flag):
+                raise self.err(line, f"{name}: {what} is not supported")
+        if it.get("sign") is not None:
+            raise self.err(line, f"{name}: SIGN clause is not supported")
+        if it.get("other"):
+            raise self.err(line, f"{name}: {it['other'][0]} is not "
+                           "supported")
+        if it.get("inner_occurs"):
+            raise self.err(line, f"{name}: OCCURS given twice")
+        if level == 77:
+            full, parents = name, []
+        else:
+            full = (parents[-1] + "-" + name) if parents else name
+        item = {"name": full, "short": name, "level": level,
+                "field": field_name(full), "pic": None, "value": None,
+                "parents": list(parents), "filler": is_filler, "line": line,
+                "usage": "display"}
+        if it.get("redefines"):
+            redef = it["redefines"]
+            if level in (66, 77, 88):
+                raise self.err(line, f"REDEFINES on a level {level} item is "
+                               "not supported")
+            tgt = (parents[-1] + "-" + redef) if parents else redef
+            prev = next((x for x in reversed(self.items)
+                         if x["name"] == tgt and x["level"] == level), None)
+            if prev is None:
+                raise self.err(line, f"{name} REDEFINES {redef}: no item "
+                               f"{redef} at level {level:02d} directly "
+                               "before it")
+            item["redefines"] = tgt
+        for g in reversed(parents):
+            gi = next((x for x in self.items if x["name"] == g), None)
+            if gi is not None and gi.get("usage") == "comp3":
+                item["usage"] = "comp3"
+                break
+        usage = it.get("usage")
+        utype = usage["type"] if usage else None
+        pic = it.get("picture")
+        if pic is not None:
+            item["pic"] = pic["text"]
+            info = parse_pic(pic["text"])
+            item["picinfo"] = info
+            item["type"] = {"int": "i64", "float": "f64",
+                            "str": "str"}[info["kind"]]
+            item["len"] = info["len"]
+            item["dec"] = info["dec"]
+            if utype == "Packed":
+                item["usage"] = "comp3"
+            elif utype == "Display":
+                item["usage"] = "display"
+            elif utype is not None:
+                raise self.err(
+                    line, f"USAGE {self._usage_word(usage)} is not supported "
+                    "(cobol2rust models numbers as i64/f64; only DISPLAY "
+                    "and COMP-3 storage are handled)")
+            if it.get("value") is not None:
+                item["value"] = self._value(it["value"], line)
+        else:
+            if utype not in (None, "Display", "Packed") \
+                    and not it.get("children"):
+                raise self.err(
+                    line, f"{name}: USAGE {self._usage_word(usage)} without "
+                    "PIC is not supported yet (audit N09 native binary, N11 "
+                    "USAGE INDEX, N12 pointers)")
+            if utype == "Packed":
+                item["usage"] = "comp3"
+            item["picinfo"] = {"kind": "group", "len": 0, "dec": 0,
+                               "signed": False}
+            item["type"] = "group"
+            item["len"] = 0
+            item["dec"] = 0
+            if it.get("value") is not None:
+                v = self._value(it["value"], line)
+                if not v.get("fig"):
+                    raise self.err(
+                        line, f"VALUE on group {name} with a literal is not "
+                        "supported yet (only figurative constants: SPACES, "
+                        "ZEROS, ALL \"x\", ...; audit D19)")
+                item["value"] = v
+            if it.get("occurs"):
+                raise self.err(line, "OCCURS on a group item is not "
+                               "supported yet")
+        occ = it.get("occurs")
+        if occ:
+            if occ.get("keys") or occ.get("indexed_by"):
+                raise self.err(line, f"{name}: OCCURS ... KEY / INDEXED BY "
+                               "is not supported yet")
+            lo, hi = occ["min"], occ["max"]
+            if hi < 1:
+                raise self.err(line, "OCCURS count must be >= 1")
+            if hi < lo:
+                raise self.err(line, "OCCURS range is lo TO hi, got hi < lo")
+            item["occurs"] = hi
+            dep = occ.get("depending_on")
+            if dep:
+                item["odo"] = {"var": dep["name"], "min": lo, "max": hi}
+        self.items.append(item)
+        kids = parents + [full] if level != 77 else []
+        for c in it.get("children", []):
+            self._entry(c, kids, item)
+        return item
+
+    @staticmethod
+    def _usage_word(u):
+        return u.get("word") or {"Binary": "BINARY", "Index": "INDEX",
+                                 "PackedUnsigned": "COMP-6",
+                                 "National": "NATIONAL"}.get(u["type"],
+                                                             u["type"])
+
+    def _entry_88(self, it, parent):
+        name, line = it["name"], self._line(it)
+        if parent is None:
+            raise self.err(line, f"level 88 {name} has no conditional "
+                           "variable before it")
+        if parent["type"] == "group":
+            raise self.err(
+                line, f"level 88 {name} on group item {parent['short']} is "
+                "not supported yet (only elementary conditional variables; "
+                "audit D03)")
+        if it.get("condition_any"):
+            raise self.err(line, f"level 88 {name}: VALUE ANY is not "
+                           "supported")
+        values = []
+        for cv in it.get("condition_values", []):
+            lo = self._value(cv["from"], line)
+            hi = self._value(cv["thru"], line) if cv.get("thru") else None
+            values.append((lo, hi))
+        if not values:
+            raise self.err(line, f"level 88 {name} needs a VALUE clause")
+        false_val = None
+        if it.get("false_value") is not None:
+            false_val = self._value(it["false_value"], line)
+        cond = {"name": name, "var": parent["name"], "values": values,
+                "false": false_val, "line": line}
+        self.conds.setdefault(name, []).append(cond)
+
+    # -- literals and operands -----------------------------------------------
+    @staticmethod
+    def _num(text):
+        neg = text.startswith("-")
+        t = text.lstrip("+-")
+        if "." in t:
+            v = float(t)
+            node = {"k": "num", "v": -v if neg else v,
+                    "dec": len(t.split(".", 1)[1])}
+        else:
+            v = int(t)
+            node = {"k": "num", "v": -v if neg else v, "dec": 0}
+        return node
+
+    def _lit(self, lit, line):
+        kind = lit["kind"]
+        if kind == "Numeric":
+            return self._num(lit["value"])
+        if kind == "Alphanumeric":
+            return {"k": "str", "v": lit["value"], "dec": 0}
+        raise self.err(line, f"literal {lit['text']} is not supported")
+
+    _FIG = {"Zero": None, "Space": " ", "HighValue": "\xff",
+            "LowValue": "\x00", "Quote": '"'}
+
+    def _fig(self, fig, line):
+        if fig == "Zero":
+            return {"k": "num", "v": 0, "dec": 0, "fig": True}
+        if fig not in self._FIG:
+            raise self.err(line, f"figurative constant {fig} is not "
+                           "supported")
+        return {"k": "str", "v": self._FIG[fig], "dec": 0, "fig": True}
+
+    def _value(self, v, line):
+        t = v["type"]
+        if t == "Literal":
+            return self._lit(v["lit"], line)
+        if t == "Figurative":
+            return self._fig(v["fig"], line)
+        if t == "AllLiteral":
+            if not v["lit"]["value"]:
+                raise self.err(line, "ALL needs a non-empty literal")
+            return {"k": "str", "v": v["lit"]["value"], "dec": 0,
+                    "fig": True}
+        raise self.err(line, f"unsupported VALUE {t}")
+
+    def _ident(self, idn):
+        line = self._line(idn)
+        if idn.get("qualifiers"):
+            raise self.err(line, f"qualified name {idn['name']} OF "
+                           f"{' OF '.join(idn['qualifiers'])} is not "
+                           "supported yet (audit M10)")
+        if idn.get("refmod"):
+            raise self.err(line, f"reference modification of {idn['name']} "
+                           "is not supported")
+        subs = idn.get("subscripts") or []
+        if not subs:
+            return {"k": "var", "name": idn["name"], "dec": 0, "line": line}
+        if len(subs) > 1:
+            raise self.err(line, f"{idn['name']}: one subscript only "
+                           "(tables are one-dimensional)")
+        if subs[0]["type"] != "Expr":
+            raise self.err(line, f"{idn['name']}(ALL) is not supported")
+        return {"k": "sub", "name": idn["name"],
+                "idx": self._expr(subs[0]["expr"], line), "dec": 0,
+                "line": line}
+
+    def _operand(self, op, line):
+        """An operand in an item position (Parser.parse_item)."""
+        t = op["type"]
+        if t == "Ident":
+            return self._ident(op["ident"])
+        if t == "Literal":
+            return self._lit(op["lit"], line)
+        if t == "Figurative":
+            return self._fig(op["fig"], line)
+        if t == "AllLiteral":
+            return self._value(op, line)
+        if t == "Function":
+            raise self.err(line, f"FUNCTION {op['call']['name']} is not "
+                           "supported")
+        raise self.err(line, f"{t} is not supported")
+
+    def _expr(self, e, line):
+        t = e["type"]
+        if t == "Operand":
+            op = e["operand"]
+            if op["type"] == "Literal" and op["lit"]["kind"] == "Numeric" \
+                    and op["lit"]["value"].startswith("-"):
+                # Parser read -5 in an expression as negation of 5
+                n = self._num(op["lit"]["value"][1:])
+                return {"k": "neg", "op": n}
+            return self._operand(op, line)
+        if t == "Neg":
+            return {"k": "neg", "op": self._expr(e["expr"], line)}
+        if t == "Plus":
+            return self._expr(e["expr"], line)
+        if t == "Binary":
+            op = {"Add": "+", "Sub": "-", "Mul": "*", "Div": "/",
+                  "Pow": "**"}.get(e["op"])
+            if op is None:
+                raise self.err(line, f"unsupported operator {e['op']}")
+            return {"k": "bin", "op": op, "l": self._expr(e["left"], line),
+                    "r": self._expr(e["right"], line)}
+        raise self.err(line, f"unsupported expression {t}")
+
+    def _item_expr(self, e, line):
+        """An expression in an operand position: -5 is the literal -5."""
+        if e["type"] == "Neg" and e["expr"]["type"] == "Operand":
+            op = e["expr"]["operand"]
+            if op["type"] == "Literal" and op["lit"]["kind"] == "Numeric":
+                n = self._num(op["lit"]["value"])
+                n["v"] = -n["v"]
+                return n
+        if e["type"] == "Operand":
+            return self._operand(e["operand"], line)
+        return self._expr(e, line)
+
+    # -- conditions ----------------------------------------------------------
+    def _cond_ref(self, name, line):
+        cands = self.conds[name]
+        if len(cands) > 1:
+            raise self.err(line, f"condition name {name} is declared more "
+                           "than once; qualification is not supported yet "
+                           "(audit M10)")
+        return cands[0]
+
+    @staticmethod
+    def _cond_var_node(cond, ref):
+        if ref["k"] == "sub":
+            return {"k": "sub", "name": cond["var"], "idx": ref["idx"],
+                    "dec": 0, "line": ref.get("line")}
+        return {"k": "var", "name": cond["var"], "dec": 0,
+                "line": ref.get("line")}
+
+    def _cond_name(self, idn, line):
+        ref = self._ident(idn)
+        if ref["name"] not in self.conds:
+            raise self.err(line, f"{ref['name']} is not a condition name "
+                           "(a bare data name is not a condition)")
+        cond = self._cond_ref(ref["name"], line)
+        var = self._cond_var_node(cond, ref)
+        clauses, ops = [], []
+        for lo, hi in cond["values"]:
+            if hi is None:
+                cl = {"k": "cmp", "op": "=", "l": var, "r": lo}
+            else:
+                cl = {"k": "cond", "ops": ["AND"], "clauses": [
+                    {"k": "cmp", "op": ">=", "l": var, "r": lo},
+                    {"k": "cmp", "op": "<=", "l": var, "r": hi}]}
+            if clauses:
+                ops.append("OR")
+            clauses.append(cl)
+        return {"k": "cond", "clauses": clauses, "ops": ops}
+
+    def _clause(self, c, line):
+        """One condition as a clause (cmp, not, or a nested cond)."""
+        t = c["type"]
+        if t == "Relation":
+            return {"k": "cmp", "op": _REL[c["op"]],
+                    "l": self._expr(c["left"], line),
+                    "r": self._expr(c["right"], line)}
+        if t == "Name":
+            return self._cond_name(c["ident"], line)
+        if t == "Not":
+            return {"k": "not", "c": self._clause(c["cond"], line)}
+        if t in ("And", "Or"):
+            return self._cond(c, line)
+        if t == "Class":
+            raise self.err(line, "class conditions (IS NUMERIC, ...) are "
+                           "not supported yet")
+        if t == "Sign":
+            raise self.err(line, "sign conditions (IS POSITIVE, ...) are "
+                           "not supported yet")
+        raise self.err(line, f"unsupported condition {t}")
+
+    def _cond(self, c, line):
+        """A condition as Parser's flat {clauses, ops}: AND/OR in source
+        order, which the generated && / || group the way COBOL does."""
+        clauses, ops = [], []
+
+        def walk(n, under_and):
+            t = n["type"]
+            if t == "Or" and not under_and:
+                walk(n["left"], False)
+                ops.append("OR")
+                walk(n["right"], False)
+            elif t == "And":
+                walk(n["left"], True)
+                ops.append("AND")
+                walk(n["right"], True)
+            else:
+                # an OR inside an AND keeps its parentheses
+                clauses.append(self._clause(n, line) if t != "Or"
+                               else self._cond(n, line))
+        walk(c, False)
+        return {"k": "cond", "clauses": clauses, "ops": ops}
+
+    # -- PROCEDURE DIVISION --------------------------------------------------
+    def _procedure(self, pd):
+        cur = {"name": None, "body": [], "sec": None}
+        sec = None
+        for s in pd.get("sections", []):
+            if s.get("name"):
+                self.paragraphs.append(cur)
+                sec = s["name"]
+                cur = {"name": sec, "body": [], "sec": sec, "section": True}
+            for para in s.get("paragraphs", []):
+                if para.get("name"):
+                    self.paragraphs.append(cur)
+                    cur = {"name": para["name"], "body": [], "sec": sec}
+                for sent in para.get("sentences", []):
+                    for st in sent.get("statements", []):
+                        node = self._stmt(st)
+                        cur["body"].append(node)
+                        if cur["name"] is None and node.get("closed"):
+                            # the implicit main is split per sentence, as
+                            # Parser does
+                            self.paragraphs.append(cur)
+                            cur = {"name": None, "body": [], "sec": sec}
+                    if cur["name"] is None and cur["body"]:
+                        self.paragraphs.append(cur)
+                        cur = {"name": None, "body": [], "sec": sec}
+        self.paragraphs.append(cur)
+
+    def _body(self, stmts):
+        return [self._stmt(s) for s in stmts or []]
+
+    def _handlers(self, hs, line, allowed):
+        """{(kind, not): body} for the handlers a statement may have."""
+        out = {}
+        for h in hs or []:
+            key = (h["kind"], bool(h.get("not")))
+            if key not in allowed:
+                neg = "NOT " if h.get("not") else ""
+                raise self.err(line, f"{neg}{h['kind']} phrase is not "
+                               "supported on this statement")
+            out[key] = self._body(h["body"])
+        return out
+
+    @staticmethod
+    def _rounded(targets):
+        return any(t.get("rounded") is not None for t in targets)
+
+    def _stmt(self, st):
+        s = st["stmt"]
+        t = s["type"]
+        line = st["pos"]["line"]
+        fn = getattr(self, "_st_" + t.lower(), None)
+        if fn is None:
+            raise self.err(line, f"unsupported or unknown statement "
+                           f"{t.upper()!r}")
+        node = fn(s, line)
+        node.setdefault("closed", False)
+        return node
+
+    def _st_move(self, s, line):
+        if s.get("corresponding"):
+            raise self.err(line, "MOVE CORRESPONDING is not supported")
+        return {"k": "move", "srcs": [self._operand(s["from"], line)],
+                "dests": [self._ident(d) for d in s["to"]]}
+
+    def _arith(self, kind, s, line, targets_key, mode):
+        self._handlers(s.get("handlers"), line, ())
+        if s.get("corresponding"):
+            raise self.err(line, f"{kind.upper()} CORRESPONDING is not "
+                           "supported")
+        targets = s[targets_key]
+        if len(targets) != 1:
+            raise self.err(line, f"{kind.upper()}: expected TO or FROM "
+                           "with one receiving item")
+        if len(s.get("giving") or []) > 1:
+            raise self.err(line, f"{kind.upper()} ... GIVING takes one "
+                           "receiving item")
+        giving = s.get("giving") or []
+        return {"k": kind,
+                "terms": [self._operand(o, line) for o in s["operands"]],
+                "dest": self._ident(targets[0]["ident"]), "mode": mode,
+                "giving": self._ident(giving[0]["ident"]) if giving else None,
+                "rounded": self._rounded(targets + giving)}
+
+    def _st_add(self, s, line):
+        return self._arith("add", s, line, "to", "to")
+
+    def _st_subtract(self, s, line):
+        return self._arith("subtract", s, line, "from", "from")
+
+    def _st_multiply(self, s, line):
+        self._handlers(s.get("handlers"), line, ())
+        giving = s.get("giving") or []
+        if giving:
+            if len(giving) > 1:
+                raise self.err(line, "MULTIPLY ... GIVING takes one "
+                               "receiving item")
+            b = self._operand(s["by_operand"], line)
+            g = self._ident(giving[0]["ident"])
+        else:
+            if len(s["by"]) != 1:
+                raise self.err(line, "MULTIPLY ... BY takes one receiving "
+                               "item")
+            b = self._ident(s["by"][0]["ident"])
+            g = None
+        return {"k": "multiply", "a": self._operand(s["operand"], line),
+                "b": b, "giving": g,
+                "rounded": self._rounded(s["by"] + giving)}
+
+    def _st_divide(self, s, line):
+        self._handlers(s.get("handlers"), line, ())
+        giving = s.get("giving") or []
+        if not giving:
+            raise CobolError("DIVIDE: GIVING clause required in cobol2rust v1")
+        if len(giving) > 1:
+            raise self.err(line, "DIVIDE ... GIVING takes one receiving item")
+        a = self._operand(s["operand"], line)
+        b = self._operand(s["other"], line)
+        if s.get("into"):
+            a, b = b, a          # DIVIDE a INTO b  ==  b / a
+        rem = s.get("remainder")
+        return {"k": "divide", "a": a, "b": b,
+                "giving": self._ident(giving[0]["ident"]),
+                "remainder": self._ident(rem) if rem else None,
+                "rounded": self._rounded(giving)}
+
+    def _st_compute(self, s, line):
+        self._handlers(s.get("handlers"), line, ())
+        if len(s["targets"]) != 1:
+            raise self.err(line, "COMPUTE with several receiving items is "
+                           "not supported")
+        tg = s["targets"][0]
+        return {"k": "compute", "dest": self._ident(tg["ident"]),
+                "expr": self._expr(s["expr"], line),
+                "rounded": tg.get("rounded") is not None}
+
+    def _st_accept(self, s, line):
+        self._handlers(s.get("handlers"), line, ())
+        frm = s.get("from")
+        if not frm or len(frm) != 1:
+            raise self.err(line, "ACCEPT ... FROM DATE is the only ACCEPT "
+                           "supported")
+        return {"k": "accept", "dest": self._ident(s["target"]),
+                "unit": frm[0]}
+
+    def _delim(self, d, line):
+        """DELIMITED BY operand -> None (SIZE), ' ', or the literal."""
+        if d is None:
+            return None
+        t = d["type"]
+        if t == "Figurative" and d["fig"] == "Space":
+            return " "
+        if t in ("Literal", "AllLiteral") \
+                and d["lit"]["kind"] == "Alphanumeric":
+            return d["lit"]["value"]   # ALL == first occurrence for us
+        raise self.err(line, "DELIMITED BY expects a literal, SPACE, or SIZE")
+
+    def _st_string(self, s, line):
+        if s.get("pointer"):
+            raise CobolError("STRING WITH POINTER is not supported yet")
+        h = self._handlers(s.get("handlers"), line,
+                           (("Overflow", False), ("Overflow", True),
+                            ("SizeError", False), ("SizeError", True)))
+        parts = []
+        for g in s["sources"]:
+            delim = self._delim(g.get("delimiter"), line)
+            for it in g["items"]:
+                parts.append((self._operand(it, line), delim))
+        return {"k": "string", "parts": parts,
+                "dest": self._ident(s["into"]),
+                "onsize": h.get(("Overflow", False),
+                                h.get(("SizeError", False))),
+                "notonsize": h.get(("Overflow", True),
+                                   h.get(("SizeError", True)))}
+
+    def _st_unstring(self, s, line):
+        if s.get("pointer"):
+            raise self.err(line, "UNSTRING WITH POINTER is not supported")
+        if s.get("tallying"):
+            raise self.err(line, "UNSTRING ... TALLYING is not supported")
+        h = self._handlers(s.get("handlers"), line,
+                           (("Overflow", False), ("Overflow", True),
+                            ("SizeError", False), ("SizeError", True)))
+        dl = s.get("delimiters") or []
+        if len(dl) > 1:
+            raise self.err(line, "UNSTRING with several delimiters (OR) is "
+                           "not supported")
+        delim = None
+        if dl and dl[0].get("value") is not None:
+            delim = self._delim(dl[0]["value"], line)
+        dests, count = [], None
+        into = s["into"]
+        for i, tg in enumerate(into):
+            if tg.get("delimiter_in"):
+                raise self.err(line, "UNSTRING ... DELIMITER IN is not "
+                               "supported")
+            if tg.get("count_in"):
+                # cobol2rust reads a COUNT IN after the last receiver as the
+                # number of receivers filled
+                if i != len(into) - 1:
+                    raise self.err(line, "COUNT IN is supported once, after "
+                                   "the last receiving item")
+                count = self._ident(tg["count_in"])
+            dests.append(self._ident(tg["target"]))
+        counts = [self._ident(c) for c in s.get("counts") or []] or None
+        return {"k": "unstring",
+                "src": self._operand(s["source"], line), "delim": delim,
+                "dests": dests, "count": count, "counts": counts,
+                "onsize": h.get(("Overflow", False),
+                                h.get(("SizeError", False))),
+                "notonsize": h.get(("Overflow", True),
+                                   h.get(("SizeError", True)))}
+
+    def _st_display(self, s, line):
+        self._handlers(s.get("handlers"), line, ())
+        if s.get("upon") or s.get("no_advancing"):
+            raise self.err(line, "DISPLAY ... UPON / WITH NO ADVANCING is "
+                           "not supported")
+        return {"k": "display",
+                "items": [self._operand(o, line) for o in s["items"]]}
+
+    def _st_evaluate(self, s, line):
+        subj = s["subjects"]
+        if len(subj) != 1:
+            raise self.err(line, "EVALUATE ... ALSO (several subjects) is "
+                           "not supported")
+        st = subj[0]["type"]
+        truthy, negate = st == "True", st == "False"
+        if st == "Expr":
+            selector = self._expr(subj[0]["expr"], line)
+        elif st in ("True", "False"):
+            selector = None
+        else:
+            raise self.err(line, "EVALUATE subject must be TRUE, FALSE or "
+                           "an expression")
+        arms = []
+        for w in s["whens"]:
+            conds, cops = [], []
+            for alt in w["conditions"]:
+                if len(alt) != 1:
+                    raise self.err(line, "EVALUATE ... ALSO (several "
+                                   "subjects) is not supported")
+                o = alt[0]
+                ot = o["type"]
+                if conds:
+                    cops.append("OR")       # WHEN a ALSO b: either one
+                if ot == "Cond":
+                    if truthy or negate:
+                        cl = self._cond(o["cond"], line)
+                        conds.append({"k": "not", "c": cl} if negate else cl)
+                    else:
+                        # WHEN x IS > y under a value subject
+                        conds.append(self._clause(o["cond"], line))
+                elif ot == "Value" and selector is not None:
+                    if o.get("not"):
+                        raise self.err(line, "WHEN NOT value is not "
+                                       "supported")
+                    lo = self._expr(o["from"], line)
+                    if o.get("thru") is not None:
+                        hi = self._expr(o["thru"], line)
+                        rng = [{"k": "cmp", "op": ">=", "l": selector,
+                                "r": lo},
+                               {"k": "cmp", "op": "<=", "l": selector,
+                                "r": hi}]
+                        if len(w["conditions"]) == 1:
+                            conds, cops = rng, ["AND"]
+                        else:
+                            conds.append({"k": "cond", "clauses": rng,
+                                          "ops": ["AND"]})
+                    else:
+                        conds.append({"k": "cmp", "op": "=", "l": selector,
+                                      "r": lo})
+                elif ot in ("Any",):
+                    raise CobolError("EVALUATE WHEN ANY/ALL is not supported")
+                else:
+                    raise self.err(line, f"WHEN {ot.upper()} is not "
+                                   "supported here")
+            arms.append(({"k": "cond", "clauses": conds, "ops": cops},
+                         self._body(w["body"])))
+        if s.get("other") is not None:
+            arms.append((None, self._body(s["other"])))
+        if not arms:
+            raise CobolError("EVALUATE: no WHEN clauses")
+        node = None
+        for cond_node, body in reversed(arms):
+            if cond_node is None:
+                cond_node = {"k": "cond", "clauses": [dict(_TRUE)],
+                             "ops": []}
+            node = {"k": "if", "cond": cond_node, "then": body,
+                    "else": [node] if node is not None else None,
+                    "closed": True}
+        return node
+
+    def _st_if(self, s, line):
+        def branch(b):
+            if b is None:
+                return None
+            if b["type"] == "NextSentence":
+                return [{"k": "noop", "closed": False}]
+            return self._body(b["body"])
+        return {"k": "if", "cond": self._cond(s["cond"], line),
+                "then": branch(s["then"]) or [],
+                "else": branch(s.get("otherwise"))}
+
+    def _st_perform(self, s, line):
+        kind = s["kind"]
+        kt = kind["type"]
+        tgt = s.get("target")
+        if tgt is not None:
+            body = [{"k": "perform_call", "para": tgt["from"],
+                     "thru": tgt.get("thru"), "closed": False}]
+        elif kt == "Once":
+            raise self.err(line, "an inline PERFORM needs TIMES, UNTIL or "
+                           "VARYING")
+        else:
+            body = self._body(s.get("body"))
+        if kt == "Once":
+            return body[0]
+        if kt == "Times":
+            return {"k": "perform_times",
+                    "count": self._operand(kind["count"], line),
+                    "body": body}
+        if kt == "Until":
+            return {"k": "perform_until",
+                    "cond": self._cond(kind["cond"], line), "body": body,
+                    "test_after": bool(kind.get("test_after"))}
+        if kt == "Varying":
+            cl = kind["clauses"]
+            if len(cl) != 1:
+                raise self.err(line, "PERFORM VARYING ... AFTER (nested "
+                               "varying, audit C11) is not supported yet")
+            c = cl[0]
+            return {"k": "perform_varying", "var": self._ident(c["var"]),
+                    "init": self._item_expr(c["from"], line),
+                    "step": self._item_expr(c["by"], line),
+                    "cond": self._cond(c["until"], line), "body": body,
+                    "test_after": bool(kind.get("test_after"))}
+        raise self.err(line, f"PERFORM {kt.upper()} is not supported")
+
+    def _st_goto(self, s, line):
+        if s.get("depending") or len(s["targets"]) != 1:
+            raise self.err(line, "GO TO ... DEPENDING ON is not supported")
+        return {"k": "goto", "para": s["targets"][0]}
+
+    def _st_goback(self, s, line):
+        return {"k": "stop"}
+
+    def _st_stop(self, s, line):
+        if s["kind"]["type"] != "Run":
+            raise self.err(line, "STOP literal is not supported")
+        return {"k": "stop"}
+
+    def _st_set(self, s, line):
+        dests = [self._operand(t, line) for t in s["targets"]]
+        a = s["action"]
+        at = a["type"]
+        if at in ("UpBy", "DownBy"):
+            op = "+" if at == "UpBy" else "-"
+            n = self._operand(a["value"], line)
+            stmts = [{"k": "compute", "dest": d, "rounded": False,
+                      "closed": False,
+                      "expr": {"k": "bin", "op": op, "l": d, "r": n}}
+                     for d in dests]
+            return self._group(stmts)
+        names = [d.get("name") for d in dests]
+        if at in ("ToTrue", "ToFalse"):
+            if not all(n in self.conds for n in names):
+                raise self.err(line, "SET ... TO TRUE/FALSE needs condition "
+                               "names")
+            moves = []
+            for d in dests:
+                cond = self._cond_ref(d["name"], line)
+                if at == "ToTrue":
+                    src = cond["values"][0][0]
+                elif cond["false"] is not None:
+                    src = cond["false"]
+                else:
+                    raise self.err(line, f"SET {d['name']} TO FALSE needs "
+                                   "WHEN SET TO FALSE on its level 88 entry")
+                moves.append({"k": "move", "srcs": [src], "closed": False,
+                              "dests": [self._cond_var_node(cond, d)]})
+            return self._group(moves)
+        if at != "To":
+            raise self.err(line, f"SET ... {at} is not supported")
+        if any(n in self.conds for n in names):
+            raise self.err(line, "SET condition-name expects TO TRUE or TO "
+                           "FALSE")
+        return {"k": "move", "srcs": [self._operand(a["value"], line)],
+                "dests": dests}
+
+    @staticmethod
+    def _group(stmts):
+        if len(stmts) == 1:
+            return stmts[0]
+        return {"k": "if", "closed": False, "else": None, "then": stmts,
+                "cond": {"k": "cond", "ops": [], "clauses": [dict(_TRUE)]}}
+
+    def _st_search(self, s, line):
+        tbl = s["table"]
+        self._ident(tbl)
+        vary = s.get("varying")
+        whens = []
+        for w in s.get("whens", []):
+            whens.append((self._cond(w["cond"], line),
+                          self._body(w.get("body"))))
+        at_end = s.get("at_end")
+        where, body = None, []
+        if len(whens) == 1 and not s.get("all"):
+            # one condition (WHERE, or a single WHEN): its body may be empty
+            (where, body), whens = whens[0], []
+        return {"k": "search", "all": bool(s.get("all")),
+                "tbl": {"k": "var", "name": tbl["name"],
+                        "line": self._line(tbl)},
+                "vary": ({"k": "var", "name": vary["name"],
+                          "line": self._line(vary)} if vary else None),
+                "where": where,
+                "at_end": self._body(at_end) if at_end is not None else None,
+                "whens": whens, "body": body}
+
+    def _st_sort(self, s, line):
+        if s["input"]["type"] != "None" or s["output"]["type"] != "None":
+            raise self.err(line, "SORT ... USING/GIVING (file-to-file sort) "
+                           "is not supported; SORT here sorts an in-memory "
+                           "OCCURS table")
+        keys = s.get("keys") or []
+        if len(keys) > 1 or any(k.get("keys") for k in keys):
+            raise self.err(line, "SORT ... KEY needs a record table; "
+                           "group-item OCCURS is not supported yet, so only "
+                           "whole-element sorts of flat tables work")
+        direction = "asc"
+        if keys and not keys[0].get("ascending"):
+            direction = "desc"
+        f = s["file"]
+        return {"k": "sort", "tbl": {"k": "var", "name": f["name"],
+                                     "line": self._line(f)},
+                "dir": direction}
+
+    def _st_initialize(self, s, line):
+        if s.get("replacing") or s.get("to_value") or s.get("with_filler") \
+                or s.get("to_default"):
+            raise self.err(line, "INITIALIZE ... REPLACING / TO VALUE is not "
+                           "supported")
+        return {"k": "initialize",
+                "dests": [self._ident(d) for d in s["targets"]]}
+
+    _MODES = {"Input": "INPUT", "Output": "OUTPUT", "InputOutput": "I-O",
+              "Extend": "EXTEND"}
+
+    def _st_open(self, s, line):
+        opens = []
+        for e in s["entries"]:
+            for f in e["files"]:
+                opens.append({"mode": self._MODES[e["mode"]], "file": f})
+        return {"k": "open", "opens": opens}
+
+    def _st_close(self, s, line):
+        return {"k": "close", "closes": list(s["files"])}
+
+    def _st_read(self, s, line):
+        if s.get("key") or s.get("previous"):
+            raise self.err(line, "READ ... KEY / PREVIOUS is not supported")
+        h = self._handlers(s.get("handlers"), line,
+                           (("AtEnd", False), ("AtEnd", True)))
+        into = s.get("into")
+        atend, atend_para = h.get(("AtEnd", False)), None
+        if atend and len(atend) == 1 and atend[0]["k"] == "goto":
+            # AT END para-name (or AT END GO TO para): jump straight there
+            atend, atend_para = None, atend[0]["para"]
+        return {"k": "read", "file": s["file"],
+                "into": self._ident(into) if into else None,
+                "atend": atend, "atend_para": atend_para,
+                "notend": h.get(("AtEnd", True))}
+
+    def _st_write(self, s, line):
+        self._handlers(s.get("handlers"), line, ())
+        if s.get("advancing"):
+            raise self.err(line, "WRITE ... ADVANCING is not supported")
+        frm = s.get("from")
+        return {"k": "write", "name": self._ident(s["record"])["name"],
+                "frm": self._operand(frm, line) if frm else None}
+
+    def _st_rewrite(self, s, line):
+        self._handlers(s.get("handlers"), line, ())
+        frm = None
+        if s.get("from"):
+            # REWRITE rec FROM field (audit F17), as in Parser.st_rewrite
+            frm = self._operand(s["from"], line)
+        return {"k": "rewrite", "name": self._ident(s["record"])["name"],
+                "frm": frm}
+
+    _SCOPES = {"All": "all", "First": "first", "Leading": "leading",
+               "Trailing": "trailing"}
+
+    def _st_inspect(self, s, line):
+        if s.get("converting"):
+            raise self.err(line, "INSPECT ... CONVERTING is not supported")
+        clauses = []
+        for tf in s.get("tallying", []):
+            for ti in tf["items"]:
+                if ti["mode"] == "Characters":
+                    # FOR CHARACTERS [BEFORE|AFTER INITIAL item] (audit
+                    # T07), as in Parser.st_inspect
+                    bounds = ti.get("bounds") or []
+                    if len(bounds) > 1:
+                        raise self.err(line, "INSPECT TALLYING FOR "
+                                       "CHARACTERS takes one BEFORE or "
+                                       "AFTER INITIAL phrase")
+                    scope, pat = "characters", None
+                    if bounds:
+                        scope = ("characters_after" if bounds[0]["after"]
+                                 else "characters_before")
+                        pat = self._operand(bounds[0]["value"], line)
+                    clauses.append({"op": "tally",
+                                    "var": self._ident(tf["counter"]),
+                                    "scope": scope, "pat": pat})
+                    continue
+                if ti.get("bounds") or ti["mode"] not in self._SCOPES \
+                        or ti.get("value") is None:
+                    raise self.err(line, "INSPECT TALLYING supports ALL / "
+                                   "LEADING / TRAILING / FIRST literal "
+                                   "without BEFORE/AFTER, or CHARACTERS")
+                clauses.append({"op": "tally",
+                                "var": self._ident(tf["counter"]),
+                                "scope": self._SCOPES[ti["mode"]],
+                                "pat": self._operand(ti["value"], line)})
+        for r in s.get("replacing", []):
+            if r.get("bounds") or r["mode"] not in self._SCOPES \
+                    or r.get("from") is None:
+                raise self.err(line, "INSPECT REPLACING supports ALL / "
+                               "LEADING / TRAILING / FIRST, without "
+                               "BEFORE/AFTER")
+            clauses.append({"op": "replace", "scope": self._SCOPES[r["mode"]],
+                            "pat": self._operand(r["from"], line),
+                            "rep": self._operand(r["to"], line)})
+        if not clauses:
+            raise CobolError("INSPECT: expected TALLYING or REPLACING clause")
+        return {"k": "inspect", "tgt": self._operand(s["target"], line),
+                "clauses": clauses}
+
+    def _st_exit(self, s, line):
+        kt = s["kind"]["type"]
+        if kt == "Paragraph":
+            return {"k": "exit_paragraph"}
+        if kt == "Section":
+            return {"k": "exit_section", "line": line}
+        if kt == "Perform":
+            raise self.err(line, "EXIT PERFORM [CYCLE] is not supported yet "
+                           "(audit C18)")
+        if kt in ("Plain", "Program"):
+            return {"k": "noop"}
+        raise self.err(line, f"EXIT {kt.upper()} is not supported")
+
+    def _st_continue(self, s, line):
+        return {"k": "noop"}
+
+    def _st_nextsentence(self, s, line):
+        return {"k": "noop"}
+
+
 class CodeGen:
     def __init__(self, parser):
         self.p = parser
@@ -4103,8 +5187,34 @@ def expand_copies(src, base_dir, depth=0):
 
 
 def compile_file(src, program_name=None):
+    """Compile COBOL text (COPY already expanded) with the built-in parser."""
     p = Parser(src).parse_program()
     return CodeGen(p).compile(), p.program or program_name
+
+
+def compile_json(doc, program_name=None):
+    """Compile cobfront's JSON AST (a dict: `cobfront parse --ext
+    cobol2rust`, or the browser build's reply)."""
+    p = CobfrontParser(doc).parse_program()
+    return CodeGen(p).compile(), p.program or program_name
+
+
+def compile_path(path, parser="auto"):
+    """Compile a source file. parser: "cobfront" (the shared front end; COPY
+    and REPLACE are its job), "legacy" (the built-in parser and textual
+    COPY), or "auto" (cobfront when it is installed)."""
+    name = os.path.splitext(os.path.basename(path))[0]
+    exe = find_cobfront() if parser != "legacy" else None
+    if parser == "cobfront" and exe is None:
+        raise CobolError(f"cobfront not found: install it on PATH, set "
+                         f"{COBFRONT_ENV}, or build ../cobfront "
+                         "(cargo build --release)")
+    if exe is not None:
+        return compile_json(cobfront_json(path, exe), name)
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        src = f.read()
+    src = expand_copies(src, os.path.dirname(os.path.abspath(path)))
+    return compile_file(src, name)
 
 
 def main(argv=None):
@@ -4117,14 +5227,16 @@ def main(argv=None):
                     help="after emitting .rs, compile it with rustc and run it")
     ap.add_argument("--rustc", default=os.environ.get("COBOL2RUST_RUSTC", "rustc"),
                     help="rustc executable used by --run (env: COBOL2RUST_RUSTC)")
+    ap.add_argument("--parser", choices=("auto", "cobfront", "legacy"),
+                    default=os.environ.get("COBOL2RUST_PARSER", "auto"),
+                    help="front end: cobfront (the shared COBOL parser), "
+                         "legacy (the built-in one), or auto: cobfront if "
+                         "it is installed (env: COBOL2RUST_PARSER)")
     ap.add_argument("--version", action="version", version=f"cobol2rust {__version__}")
     args = ap.parse_args(argv)
 
-    with open(args.source, "r", encoding="utf-8", errors="replace") as f:
-        src = f.read()
-    src = expand_copies(src, os.path.dirname(os.path.abspath(args.source)))
     try:
-        rust, prog = compile_file(src, os.path.splitext(os.path.basename(args.source))[0])
+        rust, prog = compile_path(args.source, args.parser)
     except CobolError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

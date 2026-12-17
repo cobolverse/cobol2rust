@@ -29,6 +29,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install GnuCOBOL (the reference for the examples and probes)
         run: sudo apt-get update && sudo apt-get install -y gnucobol3
+      - name: Build cobfront and its WebAssembly build (the playground's front end)
+        run: tools/get-cobfront.sh --wasm
       - name: Build the site (fails if any golden or probe regresses)
         run: python tools/build_site.py --strict
       - uses: actions/upload-pages-artifact@v3

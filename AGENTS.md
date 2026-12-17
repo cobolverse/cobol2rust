@@ -41,12 +41,37 @@ CI: `.github/workflows/ci.yml` runs `run_tests.py` on ubuntu + windows.
    learned a new keyword. Prefer this for new verbs (e.g. STRING →
    MOVE+COMPUTE sequences) unless the verb needs runtime state.
 
+## Front ends: cobfront and the built-in parser
+
+COBOL is read by [cobfront](https://github.com/iladin/cobfront), the parser
+shared with ferrobol and crustsmith. `compile_path` runs `cobfront parse
+--compact --ext cobol2rust` and `CobfrontParser` turns its JSON AST into
+the same `items` / `conds` / `files` / `paragraphs` that `Parser` builds,
+so CodeGen does not know which front end ran. The playground does the same
+with cobfront's WebAssembly build (`compile_json`).
+
+- **New syntax goes into cobfront** (an issue or PR there; cobol2rust-only
+  syntax becomes an extension in its `cobol2rust` preset). Then map the new
+  AST node in `CobfrontParser._st_<verb>` (or `_entry` for data), emitting
+  the dict CodeGen already handles. Unsupported nodes raise `CobolError`
+  naming the line, never a silent drop.
+- `Parser` (the built-in parser) is the fallback when cobfront is not
+  installed (`--parser legacy`). Keep the golden suite green with both: CI
+  runs it twice. Before changing either, check that the generated Rust is
+  identical for both on examples/ and on crustsmith `--compat cobol2rust`
+  programs (2,400 of them were, at the switch).
+- `tools/cobfront/Cargo.toml` pins the cobfront commit (`rev`), and cargo
+  fetches it; `tools/get-cobfront.sh` builds it into `build/cobfront`. To pick
+  up cobfront fixes, bump `rev` and run
+  `cargo update -p cobfront --manifest-path tools/cobfront/Cargo.toml`.
+
 ## Architecture map (cobol2rust.py)
 
 | Section | What to edit for |
 |---|---|
 | `STMT_KEYWORDS` | new statement words — **required** for `at_stmt_boundary()`; forgetting a word made DISPLAY swallow the next statement (the EVALUATE/WHEN bug) |
-| `lex` / `TOKRE` | tokenization |
+| `CobfrontParser` | cobfront JSON AST -> the parser dicts (`_entry`, `_cond`, `_st_*`) |
+| `lex` / `TOKRE` | tokenization (built-in parser) |
 | `Parser.parse_data_record` | DATA DIVISION levels, PIC, VALUE |
 | `Parser.parse_item` / `parse_expr` | operands, literals (ZERO/SPACE/HIGH-VALUES), arithmetic |
 | `Parser.parse_cond` / `parse_cond_clause` | IF/EVALUATE conditions |

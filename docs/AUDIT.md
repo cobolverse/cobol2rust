@@ -30,7 +30,9 @@ representative form of its ID, not every form the audit counted.
 
 ## Results
 
-"Audit" is the status the audit recorded for v0.2.0; "Now" is this branch.
+"Audit" is the status the audit recorded for v0.2.0; "Now" is this branch,
+with either front end: cobfront (the default when it is installed; see the
+README) or the built-in parser.
 
 | ID | Feature | Audit | Now | Notes |
 |---|---|---|---|---|
