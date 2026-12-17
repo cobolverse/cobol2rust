@@ -17,4 +17,4 @@ path = "pin.rs"
 [workspace]
 
 [dependencies]
-cobfront = { git = "https://github.com/iladin/cobfront", rev = "78521b1650cb53905c3c252bf020ea120935dc14", default-features = false }
+cobfront = { git = "https://github.com/iladin/cobfront", rev = "ed4f23ddf127273350a6d1a8add1503f0f300abd", default-features = false }

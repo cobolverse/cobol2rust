@@ -30,12 +30,9 @@ representative form of its ID, not every form the audit counted.
 
 ## Results
 
-"Audit" is the status the audit recorded for v0.2.0; "Now" is this branch.
-Both front ends agree on every row except three, which wait on cobfront
-itself. With cobfront (the default when it is installed; see the README),
-a `$` line in column 7 (S11) and a `*` comment line after
-`>>SOURCE FORMAT FREE` (S02) are rejected, and `2 ** 3 ** 2` groups to the
-left (A12), giving 64 where cobc gives 512.
+"Audit" is the status the audit recorded for v0.2.0; "Now" is this branch,
+with either front end: cobfront (the default when it is installed; see the
+README) or the built-in parser.
 
 | ID | Feature | Audit | Now | Notes |
 |---|---|---|---|---|
