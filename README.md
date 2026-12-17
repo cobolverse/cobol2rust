@@ -46,7 +46,7 @@ turns its JSON AST into its own (`CobfrontParser`); Python stays stdlib-only.
 `WHEN a ALSO b`, `AT END para`, `SEARCH ... WHERE`, lines past column 72).
 
 ```
-tools/get-cobfront.sh          # clone + build the pinned commit (tools/cobfront.rev) into build/cobfront
+tools/get-cobfront.sh          # cargo fetches the commit pinned in tools/cobfront/Cargo.toml; builds it into build/cobfront
 ```
 
 cobol2rust.py looks for it in `$COBOL2RUST_COBFRONT`, on `PATH`, in

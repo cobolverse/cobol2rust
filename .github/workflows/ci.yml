@@ -19,7 +19,7 @@ jobs:
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build cobfront (the shared COBOL front end) at tools/cobfront.rev
+      - name: Build cobfront (the shared COBOL front end) pinned in tools/cobfront/Cargo.toml
         shell: bash
         run: tools/get-cobfront.sh
       - name: Compile + run every example, diff against goldens (cobfront)

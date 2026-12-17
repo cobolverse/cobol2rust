@@ -60,8 +60,10 @@ with cobfront's WebAssembly build (`compile_json`).
   runs it twice. Before changing either, check that the generated Rust is
   identical for both on examples/ and on crustsmith `--compat cobol2rust`
   programs (2,400 of them were, at the switch).
-- `tools/cobfront.rev` pins the cobfront commit; `tools/get-cobfront.sh`
-  builds it into `build/cobfront`. Bump the rev to pick up cobfront fixes.
+- `tools/cobfront/Cargo.toml` pins the cobfront commit (`rev`), and cargo
+  fetches it; `tools/get-cobfront.sh` builds it into `build/cobfront`. To pick
+  up cobfront fixes, bump `rev` and run
+  `cargo update -p cobfront --manifest-path tools/cobfront/Cargo.toml`.
 
 ## Architecture map (cobol2rust.py)
 

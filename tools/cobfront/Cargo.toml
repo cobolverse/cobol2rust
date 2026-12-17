@@ -1,0 +1,20 @@
+# Pins cobfront (https://github.com/iladin/cobfront), the shared COBOL front
+# end. Nothing here is compiled into cobol2rust, which stays stdlib-only
+# Python: tools/get-cobfront.sh asks cargo for this exact commit and builds
+# cobfront's own command-line tool (and, with --wasm, its browser build) from it.
+# To move to a newer cobfront, change `rev` and run
+#   cargo update -p cobfront --manifest-path tools/cobfront/Cargo.toml
+[package]
+name = "cobol2rust-cobfront-pin"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "pin.rs"
+
+# not part of any other workspace
+[workspace]
+
+[dependencies]
+cobfront = { git = "https://github.com/iladin/cobfront", rev = "78521b1650cb53905c3c252bf020ea120935dc14", default-features = false }
