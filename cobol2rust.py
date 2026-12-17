@@ -2511,9 +2511,10 @@ class CobfrontParser:
         if t == "Plus":
             return self._expr(e["expr"], line)
         if t == "Binary":
-            op = {"Add": "+", "Sub": "-", "Mul": "*", "Div": "/"}.get(e["op"])
+            op = {"Add": "+", "Sub": "-", "Mul": "*", "Div": "/",
+                  "Pow": "**"}.get(e["op"])
             if op is None:
-                raise self.err(line, "exponentiation (**) is not supported")
+                raise self.err(line, f"unsupported operator {e['op']}")
             return {"k": "bin", "op": op, "l": self._expr(e["left"], line),
                     "r": self._expr(e["right"], line)}
         raise self.err(line, f"unsupported expression {t}")
@@ -3092,10 +3093,12 @@ class CobfrontParser:
 
     def _st_rewrite(self, s, line):
         self._handlers(s.get("handlers"), line, ())
+        frm = None
         if s.get("from"):
-            raise CobolError("REWRITE ... FROM is not supported yet")
+            # REWRITE rec FROM field (audit F17), as in Parser.st_rewrite
+            frm = self._operand(s["from"], line)
         return {"k": "rewrite", "name": self._ident(s["record"])["name"],
-                "frm": None}
+                "frm": frm}
 
     _SCOPES = {"All": "all", "First": "first", "Leading": "leading",
                "Trailing": "trailing"}
@@ -3106,11 +3109,28 @@ class CobfrontParser:
         clauses = []
         for tf in s.get("tallying", []):
             for ti in tf["items"]:
+                if ti["mode"] == "Characters":
+                    # FOR CHARACTERS [BEFORE|AFTER INITIAL item] (audit
+                    # T07), as in Parser.st_inspect
+                    bounds = ti.get("bounds") or []
+                    if len(bounds) > 1:
+                        raise self.err(line, "INSPECT TALLYING FOR "
+                                       "CHARACTERS takes one BEFORE or "
+                                       "AFTER INITIAL phrase")
+                    scope, pat = "characters", None
+                    if bounds:
+                        scope = ("characters_after" if bounds[0]["after"]
+                                 else "characters_before")
+                        pat = self._operand(bounds[0]["value"], line)
+                    clauses.append({"op": "tally",
+                                    "var": self._ident(tf["counter"]),
+                                    "scope": scope, "pat": pat})
+                    continue
                 if ti.get("bounds") or ti["mode"] not in self._SCOPES \
                         or ti.get("value") is None:
                     raise self.err(line, "INSPECT TALLYING supports ALL / "
-                                   "LEADING / TRAILING / FIRST literal, "
-                                   "without BEFORE/AFTER")
+                                   "LEADING / TRAILING / FIRST literal "
+                                   "without BEFORE/AFTER, or CHARACTERS")
                 clauses.append({"op": "tally",
                                 "var": self._ident(tf["counter"]),
                                 "scope": self._SCOPES[ti["mode"]],
