@@ -1,0 +1,16 @@
+      * ENVIRONMENT DIVISION acceptance (audit P03/P04): CONFIGURATION
+      * SECTION paragraphs and SPECIAL-NAMES are accepted and ignored.
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ENVDIV.
+       ENVIRONMENT DIVISION.
+       CONFIGURATION SECTION.
+       SOURCE-COMPUTER. IBM.
+       OBJECT-COMPUTER. IBM.
+       SPECIAL-NAMES.
+           CURRENCY SIGN IS "$".
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 A PIC 9 VALUE 5.
+       PROCEDURE DIVISION.
+           DISPLAY A.
+           STOP RUN.

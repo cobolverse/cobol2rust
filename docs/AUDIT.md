@@ -30,15 +30,18 @@ representative form of its ID, not every form the audit counted.
 
 ## Results
 
-"Audit" is the status the audit recorded for v0.2.0; "Now" is this branch,
-with cobfront as the front end (the default when it is installed; see the
-README). Five rows say what the built-in parser still rejects.
+"Audit" is the status the audit recorded for v0.2.0; "Now" is this branch.
+Both front ends agree on every row except two: with cobfront (the default
+when it is installed; see the README), a `$` line in column 7 (S11) and a
+`*` comment line after `>>SOURCE FORMAT FREE` (S02) are still rejected
+until cobfront accepts them.
 
 | ID | Feature | Audit | Now | Notes |
 |---|---|---|---|---|
-| S02 | Free format | P | **Y** | cobfront reads free format (`>>SOURCE FORMAT FREE`, `-free`); the built-in parser rejects it |
-| S04 | Continuation lines | ? | **Y** | cobfront, with cobc's padding to column 72; the built-in parser rejects them |
-| S05 | Debugging / page-eject lines | P | **Y** | cobfront: `D` lines are comments, `/` ejects; the built-in parser rejects them |
+| S02 | Free format | P | **Y** | `>>SOURCE FORMAT FREE` switches the file to free format (M14). cobc 3.1.2 has no directive; its `-F` flag oracle-verifies the semantics |
+| S04 | Continuation lines | ? | **Y** | column-7 continuations join columns 8+ (`examples/contseq.cbl` matches cobc); a literal split mid-string (S13) is still an error |
+| S05 | Debugging / page-eject lines | P | **Y** | `D` and `/` in column 7 are ignored, like cobc outside DEBUG MODE |
+| S11 | `$` vendor directives | – | **Y** | `$SET ...` and other `$` lines are skipped; probe S11 matches cobc |
 | S15 | Lower/mixed case | ? | **Y** | |
 | P-NEW-1 | THREAD-LOCAL-STORAGE | ? | – | rejected; GnuCOBOL 3.1.2 rejects it too, so there is no oracle |
 | P05 | PROCEDURE DIVISION SECTIONs | – | **Y** | new: `examples/sectiontest.cbl` |
@@ -60,23 +63,23 @@ README). Five rows say what the built-in parser still rejects.
 | N09 | COMP-5, native binary | – | – | rejected (with or without PIC) |
 | N11 | USAGE INDEX items | P | P | index-names work; a USAGE INDEX data item is rejected. It used to be taken for an empty group |
 | A11 | Division, mixed scale | P | P | f64 intermediates: `1/3*3`-style results differ in the last digit (ROADMAP M11) |
-| A12 | `**` | ? | – | rejected |
+| A12 | `**` | ? | **Y** | f64 `powf`, right-associative; `examples/exponent.cbl` matches cobc (`2**3**2 = 0512`) |
 | M02 | Numeric/alphanumeric MOVE | ? | **Y** | MOVE of a numeric item to PIC X lost its leading zeros, and of a literal was not padded |
 | K07 | Numeric vs alphanumeric compare | P | **Y** | emitted Rust that did not compile |
 | M11 | Subscripts | P | **Y** | `T(I)`, `T (I)`, `T(I + 1)` |
 | M15 | SET UP BY / DOWN BY | P | **Y** | |
 | M17 / K08 | Figurative constants | P/? | **Y** | added HIGH-VALUE, LOW-VALUE, QUOTE(S), ALL "x", ALL SPACES |
-| K03 | Abbreviated conditions | ? | **Y** | cobfront expands `IF A = 1 OR 3` and `A > 1 AND < 5`; the built-in parser rejects them |
+| K03 | Abbreviated conditions | ? | **Y** | `IF A = 1 OR 3`, `AND < 5`; a full condition after AND/OR (`OR B IS EQUAL TO C`) is not misread as abbreviated |
 | C05 | EVALUATE ALSO / ANY / NOT | P | P | single-subject EVALUATE works; multi-subject ALSO is rejected |
 | T04 | UNSTRING DELIMITED BY ALL / OR | P | P | one delimiter works; `OR` is rejected |
 | T05 | DELIMITER IN / COUNT IN | P | P | COUNT IN works; DELIMITER IN is rejected |
-| T07 | INSPECT TALLYING | P | P | ALL and LEADING work; CHARACTERS is rejected. LEADING used to count only the first copy |
+| T07 | INSPECT TALLYING | P | **Y** | ALL, LEADING, CHARACTERS with BEFORE/AFTER INITIAL; `examples/inspectchars.cbl` |
 | T08 | INSPECT REPLACING | Y | **Y** | REPLACING LEADING used to replace only the first copy: `examples/inspectlead.cbl` |
 | B03 | SORT of a table | P | **Y** | |
 | F04 | LINE SEQUENTIAL | P | **Y** | |
-| F17 | REWRITE FROM | P | P | REWRITE works; FROM is rejected |
+| F17 | REWRITE FROM | P | **Y** | `examples/fdrewrite.cbl` verified against cobc (OUTPUT→I-O→INPUT session) |
 | F20 | Several 01 records per FD | ? | – | the second record became separate storage; now an error |
-| F21 | FD clauses | P | **Y** | VALUE OF FILE-ID sets the path; with cobfront, BLOCK / RECORD CONTAINS, LABEL RECORDS and RECORDING MODE are accepted and ignored (line-sequential records) |
+| F21 | FD clauses | P | **Y** | BLOCK / RECORD CONTAINS, LABEL RECORDS, VALUE OF FILE-ID, RECORDING MODE (M14) |
 | I01 | CALL literal | – | – | rejected (non-goal in v1) |
 | C16, K07† | detector caveats | P | n/a | "control-flow graph not built" and "type binding unavailable" describe the audit's detector, not a feature |
 
@@ -94,7 +97,12 @@ after these changes; seed 763 is the known division gap, as before.
   M13): a record that uses REDEFINES keeps a byte image. The leading
   blockers left per corpus are then S11 (`$SET` directives) for A, P03/P04
   (SPECIAL-NAMES, OBJECT-COMPUTER) and S13 for C, and THREAD-LOCAL-STORAGE
-  for B (S04, continuation lines, works with cobfront).
+  and S04 (continuation lines) for B.
+- **M14 unlock (2026-12-14).** The source-format blockers above are done:
+  S11 (`$` directives, probe added), P03/P04 (probes added, both MATCH),
+  S04 (column-7 continuations, `examples/contseq.cbl`). The leading
+  blockers left per corpus are S13 (literal continued mid-string) for C
+  and THREAD-LOCAL-STORAGE for B.
 - **THREAD-LOCAL-STORAGE (action 3).** cobol2rust builds one
   single-threaded main program with no CALL, so thread-local storage would
   behave exactly like WORKING-STORAGE today; real semantics need run units
