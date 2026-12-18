@@ -6,6 +6,11 @@ stdout against expected/<name>.txt. Usage:
     python run_tests.py            # test all
     python run_tests.py hello      # test one
     python run_tests.py --regen    # rewrite expected/*.txt from current output
+
+examples/machine/*.cbl go through the machine backend (--backend machine),
+which needs cobfront; their goldens in expected/machine/ are GnuCOBOL's own
+output (cobc -x), not output this compiler once produced. They are skipped
+when no cobfront executable can be found.
 """
 import os
 import subprocess
@@ -43,13 +48,19 @@ def rustc():
 
 
 def run_one(name, regen=False):
+    machine = name.startswith("machine/")
+    if machine and find_cobfront() is None:
+        return "SKIP", "no cobfront executable (tools/get-cobfront.sh builds one)"
     cbl = os.path.join(EX, name + ".cbl")
     rs = os.path.join(BUILD, name + ".rs")
     exe = os.path.join(BUILD, name + (".exe" if IS_WIN else ""))
     exp = os.path.join(EXP, name + ".txt")
 
-    r = subprocess.run([sys.executable, os.path.join(ROOT, "cobol2rust.py"),
-                        cbl, "-o", rs], capture_output=True, text=True)
+    os.makedirs(os.path.dirname(rs), exist_ok=True)
+    cmd = [sys.executable, os.path.join(ROOT, "cobol2rust.py"), cbl, "-o", rs]
+    if machine:
+        cmd += ["--backend", "machine"]
+    r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         return "FAIL", f"compile: {r.stdout.strip()} {r.stderr.strip()}"
     r = subprocess.run(rustc() + ["-O", rs, "-o", exe],
@@ -58,7 +69,7 @@ def run_one(name, regen=False):
         return "FAIL", f"rustc: {r.stderr.strip()[:500]}"
     r = subprocess.run([exe], capture_output=True, text=True, timeout=10)
     out = r.stdout
-    if regen:
+    if regen and not machine:   # machine goldens come from cobc, not from us
         os.makedirs(EXP, exist_ok=True)
         with open(exp, "w", newline="") as f:
             f.write(out)
@@ -74,12 +85,21 @@ def run_one(name, regen=False):
     return "DIFF", f"got:\n{out!r}\nwant:\n{want!r}"
 
 
+def find_cobfront():
+    sys.path.insert(0, ROOT)
+    import cobol2rust
+    return cobol2rust.find_cobfront()
+
+
 def main():
     os.makedirs(BUILD, exist_ok=True)
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     regen = "--regen" in sys.argv
-    names = args or sorted(f[:-4] for f in os.listdir(EX)
-                           if f.endswith(".cbl"))
+    names = args or (sorted(f[:-4] for f in os.listdir(EX)
+                            if f.endswith(".cbl"))
+                     + sorted("machine/" + f[:-4]
+                              for f in os.listdir(os.path.join(EX, "machine"))
+                              if f.endswith(".cbl")))
     results = []
     for n in names:
         status, msg = run_one(n, regen)
@@ -91,7 +111,10 @@ def main():
             line += "\n" + "\n".join("       " + l for l in msg.splitlines())
         print(line)
     bad = [n for n, s, _ in results if s in ("FAIL", "DIFF", "NEW")]
-    print(f"\n{len(results) - len(bad)}/{len(results)} passed")
+    skipped = [n for n, s, _ in results if s == "SKIP"]
+    ran = len(results) - len(skipped)
+    print(f"\n{ran - len(bad)}/{ran} passed"
+          + (f" ({len(skipped)} skipped)" if skipped else ""))
     sys.exit(1 if bad else 0)
 
 
