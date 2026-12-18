@@ -463,6 +463,12 @@ If undertaken, do the SCOPED variant first:
 5. Only then consider expanding to storage-level `Dec` (which would
    also lift the 18-digit PIC ceiling to ~38 via i128).
 
+Update (2026-12-18, cobol2rust#7): a COMPUTE built only from `+ - *` on
+fixed-point items and decimal literals now runs as an exact i128 scaled
+by a power of ten (`CodeGen._exact`), so 17- and 18-digit results keep
+their low digits. Storage, `conv()` and DISPLAY are unchanged. Division
+and `**` still use f64 (audit A11), which is steps 1-3 above.
+
 ## Explicit non-goals (v1)
 - CICS/DB2/SQL embedded, REPORT WRITER, dynamic CALL,
   interprogram communication, ANSI-74 vs 85 dialect switching, threads.

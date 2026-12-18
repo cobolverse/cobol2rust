@@ -3752,6 +3752,105 @@ class CodeGen:
                 f"if let Some(__e) = ctx.{it['field']}.get_mut(__si) "
                 f"{{ *__e = {self.conv('__v0', vtype, it)}; }}"]
 
+    # -- exact fixed-point intermediates (cobol2rust#7) ----------------------
+    #
+    # An f64 carries about 16 significant digits, so a COMPUTE whose exact
+    # result has 17 or more lost its low digits (9888 * A * B + 1577 gave
+    # ...800 for ...799.944). GnuCOBOL and gcobol keep at least 31 digits.
+    # When an expression uses only + - * on fixed-point items and decimal
+    # literals, _exact() builds it as an i128 scaled by a power of ten, which
+    # is exact up to 38 digits. Division and ** still go through f64 (audit
+    # A11).
+
+    _EXACT_MAX_DIGITS = 36
+
+    def _exact(self, node):
+        """(code, scale, digits): node as an exact i128 holding its value
+        times 10**scale; digits bounds the significant digits. None when the
+        node needs f64 (division, **, a float literal that is not a short
+        decimal, a non-numeric operand)."""
+        k = node.get("k")
+        if k == "num":
+            v = node["v"]
+            if isinstance(v, bool):
+                return None
+            if isinstance(v, float):
+                r = repr(abs(v))
+                if not re.fullmatch(r"[0-9]+\.[0-9]+", r):
+                    return None
+                ip, fp = r.split(".")
+                fp = fp.rstrip("0")
+                m = int(ip + fp)
+                m = -m if v < 0 else m
+                return f"({m}i128)", len(fp), max(1, len(str(abs(m))))
+            return f"({v}i128)", 0, max(1, len(str(abs(v))))
+        if k in ("var", "sub"):
+            code, t = self.expr(node)
+            if t not in ("i64", "f64"):
+                return None
+            it = self.item(node)
+            pic = it.get("picinfo") or {}
+            if pic.get("kind") not in ("int", "float") or pic.get("edit"):
+                return None
+            dec = pic.get("dec", 0) if t == "f64" else 0
+            digits = pic.get("indig", 0) + pic.get("dec", 0)
+            if digits <= 0 or (t == "i64" and pic.get("dec", 0)):
+                return None
+            if t == "i64":
+                return f"(({code}) as i128)", 0, digits
+            return (f"((({code}) * {10 ** dec}.0).round() as i128)",
+                    dec, digits)
+        if k == "neg":
+            r = self._exact(node["op"])
+            return None if r is None else (f"(-{r[0]})", r[1], r[2])
+        if k == "bin" and node["op"] in ("+", "-", "*"):
+            lft, rgt = self._exact(node["l"]), self._exact(node["r"])
+            if lft is None or rgt is None:
+                return None
+            (lc, ls, ld), (rc, rs, rd) = lft, rgt
+            if node["op"] == "*":
+                return f"({lc} * {rc})", ls + rs, ld + rd
+            sc = max(ls, rs)
+            if sc > ls:
+                lc = f"({lc} * {10 ** (sc - ls)}i128)"
+            if sc > rs:
+                rc = f"({rc} * {10 ** (sc - rs)}i128)"
+            return (f"({lc} {node['op']} {rc})", sc,
+                    max(ld + sc - ls, rd + sc - rs) + 1)
+        return None
+
+    def _exact_result(self, node, dest_it, rounded):
+        """(code, type) for an exact COMPUTE result already scaled to the
+        receiver's decimals (truncated, or rounded half away from zero for
+        ROUNDED), or None when the expression needs f64."""
+        dt = dest_it.get("type")
+        if dt not in ("i64", "f64"):
+            return None
+        pic = dest_it.get("picinfo") or {}
+        if pic.get("kind") not in ("int", "float"):
+            return None
+        ex = self._exact(node)
+        if ex is None or ex[2] > self._EXACT_MAX_DIGITS:
+            return None
+        code, sc, _d = ex
+        dd = pic.get("dec", 0) if dt == "f64" else 0
+        if sc > dd:
+            p = 10 ** (sc - dd)
+            if rounded:
+                code = (f"{{ let __x: i128 = {code}; let __h = {p // 2}i128; "
+                        f"(if __x < 0 {{ __x - __h }} else {{ __x + __h }})"
+                        f" / {p}i128 }}")
+            else:
+                code = f"({code} / {p}i128)"   # i128 / truncates toward 0
+        elif sc < dd:
+            code = f"({code} * {10 ** (dd - sc)}i128)"
+        # keep 18 low-order digits so the i64 cast is lossless; conv() then
+        # cuts to the receiver's PIC digits as for any other store
+        code = f"(({code}) % 1000000000000000000i128) as i64"
+        if dt == "i64":
+            return code, "i64"
+        return f"(({code}) as f64 / {10 ** dd}.0)", "f64"
+
     def _apply_rounded(self, val, t, dest_it):
         """COBOL ROUNDED: round the result to the destination's precision
         (half away from zero) BEFORE storing/truncating."""
@@ -4189,9 +4288,13 @@ class CodeGen:
 
         elif k == "compute":
             dit = self.item(s["dest"])
-            ec, et = self.expr(s["expr"])
-            if s.get("rounded"):
-                ec, et = self._apply_rounded(ec, et, dit)
+            exact = self._exact_result(s["expr"], dit, s.get("rounded"))
+            if exact is not None:
+                ec, et = exact
+            else:
+                ec, et = self.expr(s["expr"])
+                if s.get("rounded"):
+                    ec, et = self._apply_rounded(ec, et, dit)
             lines = self.store(s["dest"], ec, et, dit) + [f"pc = {ft};"]
             self.L(i, "COMPUTE", lines)
 
@@ -4417,7 +4520,10 @@ class CodeGen:
                             f"None => __v }} }}")
                 lines.append(f"__sb.push_str(&({code}));")
             lines.append(f"let __ovf = __sb.chars().count() > {dit['len']};")
-            lines.append(f"ctx.{dit['field']} = pad_str(&__sb, {dit['len']});")
+            # STRING writes only the characters it transfers: the rest of
+            # the receiver keeps its old contents (cobol2rust#7, seed 242).
+            lines.append(f"ctx.{dit['field']} = __string_into("
+                         f"&ctx.{dit['field']}, &__sb, {dit['len']});")
             if s.get("onsize") or s.get("notonsize"):
                 on_t = s["onsize_id"] if s.get("onsize") else ft
                 not_t = s["notonsize_id"] if s.get("notonsize") else ft
@@ -4917,6 +5023,15 @@ fn __dec_packed(a: &[u8], off: usize, nb: usize) -> i64 {
         }
     }
     if a[off + nb - 1] & 0x0F == 0x0D { -v } else { v }
+}
+
+// STRING ... INTO: the transferred characters, then whatever the receiver
+// held after them (STRING never space-fills the rest of its receiver).
+fn __string_into(old: &str, sent: &str, n: usize) -> String {
+    let mut out: String = sent.chars().take(n).collect();
+    let k = out.chars().count();
+    out.extend(old.chars().skip(k).take(n - k));
+    pad_str(&out, n)
 }
 
 fn pad_str(s: &str, n: usize) -> String {

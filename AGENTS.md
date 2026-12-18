@@ -84,7 +84,10 @@ with cobfront's WebAssembly build (`compile_json`).
 ## Conventions
 
 - Numeric data: `i64` (fixed-point, scaled by PIC decimals); float
-  literals `f64`; `unify()` promotes mixed arithmetic to f64.
+  literals `f64`; `unify()` promotes mixed arithmetic to f64. A COMPUTE
+  with only `+ - *` takes the exact i128 path instead (`_exact_result`).
+- STRING writes only the characters it transfers (`__string_into`); the
+  rest of the receiver keeps its old contents.
 - String data: Rust `String` fields, always space-**padded** to PIC X(n)
   via `pad_str()`; comparisons of padded strings must trim first
   (see how `clause()` handles str).
