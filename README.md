@@ -73,7 +73,7 @@ COPY members are found in `copy/`, the source directory, and `copylib/`
 | **String verbs** | `STRING ... DELIMITED BY ... INTO ... SIZE`, `UNSTRING ... DELIMITED BY ... INTO ... COUNT IN/COUNTS IN`, `INSPECT TALLYING/REPLACING ALL/FIRST/LEADING/TRAILING`, ON/NOT ON SIZE ERROR |
 | **Tables** | `OCCURS n`, `OCCURS n TO m DEPENDING ON var`, subscripting (bounds-safe), `SET index TO n`, index arithmetic, `SEARCH`/`SEARCH ALL` (linear scan), `AT END`, `SORT tbl [ASCENDING\|DESCENDING]` (stable in-memory sort of a flat table; int/float/string elements) |
 | **File I/O** | `FD` + `VALUE OF FILE-ID`, line-based sequential files via `std::fs`: `OPEN INPUT/OUTPUT/I-O/EXTEND`, `READ ... INTO ... AT END/NOT AT END` (inline or paragraph), `WRITE`, `REWRITE`, `CLOSE` |
-| **Misc** | `DISPLAY` (numeric formatting per PIC, string padding), **PIC edit symbols** `, . $ * + - B 0 Z` (Z suppression, floating `$$`/`**`, conditional commas, sign slots), `ACCEPT ... FROM DATE` (YYYYMMDD), `COPY` (textual), `INITIALIZE`, `ZERO/SPACE/HIGH-VALUES/LOW-VALUES` literals |
+| **Misc** | `DISPLAY` (numeric formatting per PIC, string padding), **PIC edit symbols** `, . $ * + - B 0 Z` (Z suppression, floating `$$`/`**`, conditional commas, sign slots), `ACCEPT ... FROM DATE` (YYYYMMDD), `COPY` (textual), `RETURN-CODE` (the exit status), `INITIALIZE`, `ZERO/SPACE/HIGH-VALUES/LOW-VALUES` literals |
 | **Codegen style** | Every statement is a numbered step in a PC state machine — no Rust control flow, so COBOL `GO TO`/`PERFORM THRU` semantics are exact |
 
 ### Explicit non-goals (v1)
