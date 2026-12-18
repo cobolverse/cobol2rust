@@ -88,7 +88,7 @@ TOKRE = re.compile(r"""
     (?P<str>\"[^\"]*\")
   | (?P<num>\d+(?:\.\d+)?)
   | (?P<word>[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9][A-Za-z0-9]*)*)
-  | (?P<op>>=|<=|<>|!=|[=<>+\-*/(),;.$])
+  | (?P<op>>=|<=|<>|!=|[=<>+\-*/(),;.$:])
   | (?P<ws>\s+)
 """, re.X)
 
@@ -921,14 +921,35 @@ class Parser:
             if self.at_op("("):
                 self.next()
                 idx = self.parse_expr()
+                if self.at_op(":"):            # X(start:len)
+                    node["refmod"] = self._refmod_rest(idx, w, t[2])
+                    return node
                 if not self.at_op(")"):
                     raise CobolError(f"line {t[2]}: unbalanced ( in "
                                      f"subscript {w}(")
                 self.next()
                 node = {"k": "sub", "name": w, "idx": idx, "dec": 0,
                         "line": t[2]}
+                if self.at_op("("):            # X(sub)(start:len)
+                    self.next()
+                    start = self.parse_expr()
+                    if not self.at_op(":"):
+                        raise CobolError(f"line {t[2]}: {w}: one subscript "
+                                         "only (tables are one-dimensional)")
+                    node["refmod"] = self._refmod_rest(start, w, t[2])
             return node
         raise CobolError(f"line {t[2]}: expected an operand, found {t[1]!r}")
+
+    def _refmod_rest(self, start, name, line):
+        """After 'start' of a reference modification, at ':': read the
+        optional length and the closing parenthesis."""
+        self.next()                            # ':'
+        ln = None if self.at_op(")") else self.parse_expr()
+        if not self.at_op(")"):
+            raise CobolError(f"line {line}: unbalanced ( in reference "
+                             f"modification of {name}")
+        self.next()
+        return {"start": start, "len": ln}
 
     def parse_expr(self):
         node = self.parse_term()
@@ -2465,9 +2486,17 @@ class CobfrontParser:
             raise self.err(line, f"qualified name {idn['name']} OF "
                            f"{' OF '.join(idn['qualifiers'])} is not "
                            "supported yet (audit M10)")
-        if idn.get("refmod"):
-            raise self.err(line, f"reference modification of {idn['name']} "
-                           "is not supported")
+        rm = idn.get("refmod")
+        if rm:
+            rm = {"start": self._expr(rm["start"], line),
+                  "len": (self._expr(rm["length"], line)
+                          if rm.get("length") is not None else None)}
+        node = self._ident_base(idn, line)
+        if rm:
+            node["refmod"] = rm
+        return node
+
+    def _ident_base(self, idn, line):
         subs = idn.get("subscripts") or []
         if not subs:
             return {"k": "var", "name": idn["name"], "dec": 0, "line": line}
@@ -3385,6 +3414,12 @@ class CodeGen:
     def item(self, ref, allow_group=False):
         if ref["k"] not in ("var", "sub"):
             raise CobolError("expected a data name here")
+        if ref.get("refmod"):
+            # expr() and store() strip the refmod before they get here;
+            # anywhere else it would be silently ignored
+            raise CobolError(
+                f"line {ref.get('line', '?')}: reference modification of "
+                f"{ref['name']} is not supported in this position yet")
         it = self.items_by_name.get(ref["name"])
         if it is None:
             it = self._resolve_short(ref)
@@ -3407,8 +3442,43 @@ class CodeGen:
         if it is None:
             it = self._resolve_short(ref)
         if it is not None and it["type"] == "group":
+            if ref.get("refmod"):
+                raise CobolError(
+                    f"line {ref.get('line', '?')}: reference modification "
+                    f"of the group {it['name']} is not supported yet")
             return it
         return None
+
+    # -- reference modification: X(start:len) (cobol2rust#10) ---------------
+
+    @staticmethod
+    def _unref(ref):
+        return {k: v for k, v in ref.items() if k != "refmod"}
+
+    def _refmod_args(self, ref):
+        """Rust (start, len) arguments for __refmod / __refmod_set."""
+        rm = ref["refmod"]
+        sc, st = self.expr(rm["start"])
+        if st not in ("i64", "f64"):
+            raise CobolError(f"line {ref.get('line', '?')}: reference "
+                             "modification start must be numeric")
+        start = f"(({sc}) as i64)"
+        if rm.get("len") is None:
+            return start, "None"
+        lc, lt = self.expr(rm["len"])
+        if lt not in ("i64", "f64"):
+            raise CobolError(f"line {ref.get('line', '?')}: reference "
+                             "modification length must be numeric")
+        return start, f"Some(({lc}) as i64)"
+
+    def _refmod_base(self, ref):
+        """The item a reference modification applies to: PIC X only."""
+        it = self.item(self._unref(ref))
+        if it["type"] != "str":
+            raise CobolError(
+                f"line {ref.get('line', '?')}: reference modification of "
+                f"the numeric item {it['name']} is not supported yet")
+        return it
 
     def leaves_of(self, g):
         """Elementary items of group g, in declaration order."""
@@ -3521,6 +3591,12 @@ class CodeGen:
     def expr(self, node):
         """Return (rust_code, rust_type) where rust_type in i64|f64|str."""
         k = node["k"]
+        if node.get("refmod"):
+            self._group_of(node)               # a group: loud error
+            self._refmod_base(node)
+            code, _t = self.expr(self._unref(node))
+            start, ln = self._refmod_args(node)
+            return f"__refmod(&({code}), {start}, {ln})", "str"
         if k == "num":
             if isinstance(node["v"], float):
                 return f"({node['v']}f64)", "f64"
@@ -3628,9 +3704,17 @@ class CodeGen:
         if k == "cmp":
             l, r = cl["l"], cl["r"]
             # a figurative constant takes the length of the other operand
-            if r.get("fig") and l.get("k") in ("var", "sub"):
+            for a, b in ((l, r), (r, l)):
+                if b.get("fig") and a.get("refmod") and b.get("v") != " ":
+                    raise CobolError(
+                        f"line {a.get('line', '?')}: comparing {a['name']}"
+                        "(...:...) with a figurative constant other than "
+                        "SPACE is not supported yet")
+            if r.get("fig") and l.get("k") in ("var", "sub") \
+                    and not l.get("refmod"):
                 r = self._fill_fig(r, self.item(l, allow_group=True))
-            if l.get("fig") and r.get("k") in ("var", "sub"):
+            if l.get("fig") and r.get("k") in ("var", "sub") \
+                    and not r.get("refmod"):
                 l = self._fill_fig(l, self.item(r, allow_group=True))
             lc, lt = self.expr(l)
             rc, rt = self.expr(r)
@@ -3655,7 +3739,7 @@ class CodeGen:
         to PIC X, comparison with PIC X): its unsigned digits, zero-padded
         to the PIC's digit count, no sign or point -- as GnuCOBOL does.
         Returns None when node is not a plain numeric data item."""
-        if node.get("k") not in ("var", "sub"):
+        if node.get("k") not in ("var", "sub") or node.get("refmod"):
             return None
         it = self.item(node)
         pic = it.get("picinfo") or {}
@@ -3729,6 +3813,8 @@ class CodeGen:
     def store(self, d, value, vtype, it=None):
         """Assignment lines for destination node d: plain var or TBL(i).
         Out-of-range subscripts are silent no-ops (COBOL-undefined)."""
+        if d.get("refmod"):
+            return self._store_refmod(d, value, vtype)
         it = it if it is not None else self.item(d)
         if d.get("k") != "sub":
             return [f"ctx.{it['field']} = {self.conv(value, vtype, it)};"]
@@ -3832,6 +3918,34 @@ class CodeGen:
                     return f"(({scaled} % {total}) as f64 / {scale}.0)"
                 return f"((({scaled}).abs() % {total}) as f64 / {scale}.0)"
         return out
+
+    def _store_refmod(self, d, value, vtype, fill=False):
+        """Lines moving a value into the characters X(start:len) selects:
+        an alphanumeric move, space-padded (or, for a figurative constant,
+        repeated) to the selected length."""
+        self._group_of(d)
+        it = self._refmod_base(d)
+        if vtype == "i64":
+            value = f"(({value}) as i64).unsigned_abs().to_string()"
+        elif vtype != "str":
+            raise CobolError(
+                f"line {d.get('line', '?')}: moving a non-integer numeric "
+                f"value into {it['name']}(...:...) is not supported")
+        start, ln = self._refmod_args(d)
+        fl = "true" if fill else "false"
+        if d.get("k") != "sub":
+            f = f"ctx.{it['field']}"
+            return [f"let __v0: String = ({value}).to_string();",
+                    f"{f} = __refmod_set(&{f}, {start}, {ln}, &__v0, {fl});"]
+        if not it.get("occurs"):
+            raise CobolError(f"{d['name']}: subscripted item has no OCCURS")
+        ic, ity = self.expr(d["idx"])
+        if ity == "str":
+            raise CobolError(f"{d['name']}: subscript must be numeric")
+        return [f"let __v0: String = ({value}).to_string();",
+                f"let __si = (({ic}) - 1) as usize;",
+                f"if let Some(__e) = ctx.{it['field']}.get_mut(__si) "
+                f"{{ *__e = __refmod_set(&*__e, {start}, {ln}, &__v0, {fl}); }}"]
 
     def unify(self, ca, ta, cb, tb):
         """Combine two numeric exprs to a common type. Returns (ca, cb, type)."""
@@ -4018,8 +4132,22 @@ class CodeGen:
             lines = []
             single = len(s["srcs"]) == 1
             for j, d in enumerate(s["dests"]):
-                dit = self.item(d, allow_group=True)
                 src = s["srcs"][0] if single else s["srcs"][j]
+                if d.get("refmod"):
+                    # an alphanumeric move into the selected characters
+                    if self._group_of(src) is not None:
+                        raise CobolError(
+                            f"MOVE {src['name']} TO {d['name']}(...:...): a "
+                            "group source is not supported here yet")
+                    img = self._alnum_image(src)
+                    if img is not None:
+                        sc, st = img, "str"
+                    else:
+                        sc, st = self.expr(src)
+                    lines.extend(self._store_refmod(
+                        d, sc, st, fill=bool(src.get("fig"))))
+                    continue
+                dit = self.item(d, allow_group=True)
                 sg = self._group_of(src)
                 if self._is_area_group(dit):
                     # a record with REDEFINES: an alphanumeric move into
@@ -4031,7 +4159,7 @@ class CodeGen:
                             "the source to use REDEFINES too (byte image)")
                     img = self._alnum_image(src) if sg is None else None
                     sit = (self.item(src) if sg is None and src.get("k")
-                           == "var" else None)
+                           == "var" and not src.get("refmod") else None)
                     if sit is not None and sit.get("area") is not None:
                         # a group move takes the source's bytes as they are
                         img = "__dec_str(&ctx.__area%d, %d, %d)" % (
@@ -4290,7 +4418,7 @@ class CodeGen:
                     code, t = self.expr(it)
                     pic = {}
                     dec = 0
-                    if it["k"] in ("var", "sub"):
+                    if it["k"] in ("var", "sub") and not it.get("refmod"):
                         pic = self.item(it).get("picinfo") or {}
                         dec = self.item(it)["dec"]
                     ops.append((code, t, pic, dec))
@@ -4929,6 +5057,41 @@ fn pad_str(s: &str, n: usize) -> String {
 
 fn fmt_f64(v: f64, dec: u32) -> String {
     format!("{:.*}", dec as usize, v)
+}
+
+// Reference modification X(start:len): the selected characters, or None
+// for "to the end". COBOL leaves out-of-range positions undefined; here
+// they are cut to the item.
+fn __refmod_range(n: usize, start: i64, len: Option<i64>) -> (usize, usize) {
+    let a = ((start - 1).max(0) as usize).min(n);
+    let b = match len {
+        Some(l) => a.saturating_add(l.max(0) as usize),
+        None => n,
+    };
+    (a, b.min(n))
+}
+
+fn __refmod(s: &str, start: i64, len: Option<i64>) -> String {
+    let cs: Vec<char> = s.chars().collect();
+    let (a, b) = __refmod_range(cs.len(), start, len);
+    cs[a..b].iter().collect()
+}
+
+// MOVE v TO X(start:len): v space-padded (fill: repeated, for a
+// figurative constant) to the selected length; the rest is kept.
+fn __refmod_set(s: &str, start: i64, len: Option<i64>, v: &str, fill: bool) -> String {
+    let mut cs: Vec<char> = s.chars().collect();
+    let (a, b) = __refmod_range(cs.len(), start, len);
+    let src: Vec<char> = v.chars().collect();
+    for k in a..b {
+        let i = k - a;
+        cs[k] = if fill && !src.is_empty() {
+            src[i % src.len()]
+        } else {
+            src.get(i).copied().unwrap_or(' ')
+        };
+    }
+    cs.into_iter().collect()
 }
 
 // Truncate an f64 to `dec` decimal places the way GnuCOBOL does (it keeps
