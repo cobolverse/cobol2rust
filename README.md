@@ -33,7 +33,30 @@ $ python cobol2rust.py prog.cbl --run --rustc "rustup run stable rustc"   # cust
 | `--run` | after emitting, compile with rustc and run the program |
 | `--rustc CMD` | rustc command line for `--run` (default `$COBOL2RUST_RUSTC` or `rustc`; whitespace-split, so wrapper commands work) |
 | `--parser auto\|cobfront\|legacy` | front end (default `$COBOL2RUST_PARSER` or `auto`: cobfront when it is installed, else the built-in parser) |
+| `--backend auto\|classic\|machine` | code generator (default `$COBOL2RUST_BACKEND` or `auto`: machine when there are several source files, several programs, or `--entry`; classic otherwise) |
+| `--entry NAME` | machine backend: the program (or `AS` name) the run starts in |
+| `-I DIR` | another directory to search for COPY members (repeatable) |
 | `--version` | print version |
+
+### Machine backend: several programs, one binary
+
+`--backend machine` compiles programs that CALL each other, from one file
+or several, into one Rust program. It keeps every data item in one byte
+array laid out the way GnuCOBOL lays it out (DISPLAY, COMP-3, big-endian
+BINARY, native COMP-5, EXTERNAL records, LOCAL-STORAGE frames on a stack),
+so programs that pass records BY REFERENCE and REDEFINE them freely behave
+as they do under `cobc`. It needs cobfront. It exists to run what
+[cobolc](https://github.com/iladin/cobolc) emits for C programs:
+
+```console
+$ c2cob -S hello.c -o hello.cob
+$ python cobol2rust.py hello.cob runtime/core.cob runtime/libcobolc.cob \
+      runtime/softfloat.cob -I runtime --entry cobolc_start -o hello.rs
+$ rustc -O hello.rs && ./hello
+```
+
+ROADMAP.md (M15) lists what it does not do yet; for one program that uses
+files, SORT or UNSTRING, the classic backend is still the default.
 
 ### Front end: cobfront
 
