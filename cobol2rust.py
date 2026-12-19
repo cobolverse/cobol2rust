@@ -490,6 +490,42 @@ class Parser:
         self.expect_dot()
         self._pending_fd = {"name": fname, "path": path}
 
+    def _occurs_clause(self, item):
+        """OCCURS n [TO m] [TIMES] [DEPENDING ON var] on an elementary item
+        or a group (cobol2rust#10); the OCCURS word is next."""
+        self.next()
+        t = self.next()
+        if t[0] != "num":
+            raise CobolError(f"line {t[2]}: OCCURS expects a count")
+        n = int(float(t[1]))
+        if n < 1:
+            raise CobolError(f"line {t[2]}: OCCURS count must be >= 1")
+        lo = 1
+        if self.at_word("TO") or self.at_word("THROUGH"):
+            self.next()
+            t2 = self.next()
+            if t2[0] != "num":
+                raise CobolError(f"line {t2[2]}: OCCURS n TO expects "
+                                 "an upper count")
+            lo = n
+            n = int(float(t2[1]))
+            if n < lo:
+                raise CobolError(f"line {t2[2]}: OCCURS range is lo TO "
+                                 "hi, got hi < lo")
+        self.eat_word("TIMES")
+        if self.at_word("DEPENDING"):
+            self.next()
+            self.expect_word("ON")
+            vt = self.next()
+            if vt[0] != "word":
+                raise CobolError(f"line {vt[2]}: DEPENDING ON expects a "
+                                 "numeric data name")
+            # allocate for the max; runtime length = the odo variable
+            item["occurs"] = n
+            item["odo"] = {"var": vt[1].upper(), "min": lo, "max": n}
+        else:
+            item["occurs"] = n
+
     def parse_data_entry(self, prefix_stack):
         t = self.next()
         if t[0] == "num":
@@ -607,9 +643,8 @@ class Parser:
                     item["value"] = v
                     continue
                 if self.at_word("OCCURS"):
-                    raise CobolError(
-                        f"line {self.peek()[2]}: OCCURS on a group item is "
-                        "not supported yet")
+                    self._occurs_clause(item)
+                    continue
                 u = self.peek()
                 if u[0] == "word" and (
                         u[1].upper() in ("USAGE", "INDEX", "POINTER",
@@ -664,38 +699,7 @@ class Parser:
 
         # OCCURS n [TO m] [TIMES] [DEPENDING ON var] -- tables (M5)
         if self.at_word("OCCURS"):
-            self.next()
-            t = self.next()
-            if t[0] != "num":
-                raise CobolError(f"line {t[2]}: OCCURS expects a count")
-            n = int(float(t[1]))
-            if n < 1:
-                raise CobolError(f"line {t[2]}: OCCURS count must be >= 1")
-            lo = 1
-            if self.at_word("TO") or self.at_word("THROUGH"):
-                self.next()
-                t2 = self.next()
-                if t2[0] != "num":
-                    raise CobolError(f"line {t2[2]}: OCCURS n TO expects "
-                                     "an upper count")
-                lo = n
-                n = int(float(t2[1]))
-                if n < lo:
-                    raise CobolError(f"line {t2[2]}: OCCURS range is lo TO "
-                                     "hi, got hi < lo")
-            self.eat_word("TIMES")
-            if self.at_word("DEPENDING"):
-                self.next()
-                self.expect_word("ON")
-                vt = self.next()
-                if vt[0] != "word":
-                    raise CobolError(f"line {vt[2]}: DEPENDING ON expects a "
-                                     "numeric data name")
-                # allocate for the max; runtime length = the odo variable
-                item["occurs"] = n
-                item["odo"] = {"var": vt[1].upper(), "min": lo, "max": n}
-            else:
-                item["occurs"] = n
+            self._occurs_clause(item)
             # VALUE may trail OCCURS: PIC X(3) OCCURS 2 VALUE "ab"
             if self.at_word("VALUE") or self.at_word("VALUES"):
                 self.next()
@@ -2396,9 +2400,6 @@ class CobfrontParser:
                         "supported yet (only figurative constants: SPACES, "
                         "ZEROS, ALL \"x\", ...; audit D19)")
                 item["value"] = v
-            if it.get("occurs"):
-                raise self.err(line, "OCCURS on a group item is not "
-                               "supported yet")
         occ = it.get("occurs")
         if occ:
             if occ.get("keys") or occ.get("indexed_by"):
@@ -3302,7 +3303,9 @@ class CodeGen:
                     else:
                         cur += place(c, cur)
                         end = max(end, cur)
-                size = end - off
+                # a group table: one element's size, times the count
+                it["esize"] = end - off
+                size = it["esize"] * (it.get("occurs") or 1)
             else:
                 it["esize"] = esize(it)
                 size = it["esize"] * (it.get("occurs") or 1)
@@ -3313,6 +3316,8 @@ class CodeGen:
         groups = []                     # [[root, ...], ...]
         for r in roots:
             place(r, 0)
+        self._group_tables(items, children)
+        for r in roots:
             if r.get("redefines"):
                 k = area_of[r["redefines"]]
                 groups[k].append(r)
@@ -3410,6 +3415,41 @@ class CodeGen:
             return enc, "%s = (%s as f64) / %d.0;" % (elem, raw, 10 ** dec)
         return enc, "%s = %s;" % (elem, raw)
 
+    def _group_tables(self, items, children):
+        """OCCURS on a group item (cobol2rust#10): every elementary item
+        under the group becomes a table of the group's size, so E-A(I)
+        works as for an elementary OCCURS. "stride" is the byte distance
+        between elements (the group element's size), "gocc" names the
+        group table. Tables inside tables are not supported yet."""
+        def below(g):
+            out = []
+            for c in children.get(g["name"], []):
+                out.append(c)
+                out.extend(below(c))
+            return out
+        tables = [g for g in items
+                  if g["type"] == "group" and g.get("occurs")]
+        for g in tables:
+            where = f"line {g.get('line', '?')}: {g['short']}"
+            if g.get("odo"):
+                raise CobolError(f"{where}: OCCURS DEPENDING ON on a group "
+                                 "item is not supported yet")
+            for x in below(g):
+                if x.get("occurs"):
+                    raise CobolError(
+                        f"{where}: a table inside a group table ({x['short']}"
+                        " OCCURS) is not supported yet")
+                if x.get("redefines"):
+                    raise CobolError(
+                        f"{where}: REDEFINES inside a group table is not "
+                        "supported yet")
+        for g in tables:
+            for x in below(g):
+                x["gocc"] = g["name"]
+                if x["type"] != "group":
+                    x["occurs"] = g["occurs"]
+                    x["stride"] = g["esize"]
+
     def _area_methods(self):
         """impl block: __init_areas, __decode, __sync."""
         init, dec, sync = [], [], []
@@ -3419,8 +3459,10 @@ class CodeGen:
                 n = lf.get("occurs")
                 if n:
                     e, d = self._leaf_codec(lf, "self.%s[__i]" % f,
-                                            "%d + __i * %d" % (lf["off"],
-                                                               lf["esize"]))
+                                            "%d + __i * %d" % (
+                                                lf["off"],
+                                                lf.get("stride",
+                                                       lf["esize"])))
                     e = "for __i in 0..%d { %s }" % (n, e)
                     d = "for __i in 0..%d { %s }" % (n, d)
                 else:
@@ -3452,7 +3494,9 @@ class CodeGen:
                 f"line {ref.get('line', '?')}: reference modification of "
                 f"{ref['name']} is not supported in this position yet")
         it = self.items_by_name.get(ref["name"])
-        if it is None:
+        if ref.get("_it") is not None:
+            it = ref["_it"]         # built by _elem_refs (FILLER included)
+        elif it is None:
             it = self._resolve_short(ref)
         if it is None:
             near = self._suggest(ref["name"])
@@ -3469,6 +3513,8 @@ class CodeGen:
         """Return the group item a data reference names, else None."""
         if ref.get("k") not in ("var", "sub"):
             return None
+        if ref.get("_it") is not None:
+            return ref["_it"] if ref["_it"]["type"] == "group" else None
         it = self.items_by_name.get(ref["name"])
         if it is None:
             it = self._resolve_short(ref)
@@ -3544,27 +3590,44 @@ class CodeGen:
                     f".round() as i64)")
         return f"__zoned_str(({elem}) as i64, {n}, {signed})"
 
-    def _group_image(self, g):
-        """Rust String: group g's bytes, field after field."""
-        parts = []
-        for lf in self.leaves_of(g):
-            if lf.get("occurs"):
+    def _group_image(self, g, ref=None):
+        """Rust String: group g's bytes, field after field. With ref an
+        element of a group table, ENT(I), that element's bytes."""
+        pairs = self._elem_refs(ref or {"k": "var"}, g)
+        if all(lr is not None for _, lr in pairs):
+            parts = [self._leaf_image(lf, self.expr(lr)[0])
+                     for lf, lr in pairs]
+            if not parts:
+                return '""'
+            return "format!(\"%s\", %s)" % ("{}" * len(parts),
+                                            ", ".join(parts))
+        # the group holds tables: put each element at its offset
+        lines = [f"let mut __g: Vec<char> = vec![' '; {g['size']}];"]
+        for lf, lr in pairs:
+            off = lf["off"] - g["off"]
+            if lr is None:
                 img = self._leaf_image(lf, "*__e")
-                parts.append(f"ctx.{lf['field']}.iter().map(|__e| {img})"
-                             ".collect::<String>()")
+                st = lf.get("stride", lf["esize"])
+                lines.append(
+                    f"for (__k, __e) in ctx.{lf['field']}.iter().enumerate() "
+                    f"{{ for (__j, __c) in ({img}).chars().enumerate() "
+                    f"{{ __g[{off} + __k * {st} + __j] = __c; }} }}")
             else:
-                parts.append(self._leaf_image(lf, f"ctx.{lf['field']}"))
-        if not parts:
-            return '""'
-        return "format!(\"%s\", %s)" % ("{}" * len(parts), ", ".join(parts))
+                img = self._leaf_image(lf, self.expr(lr)[0])
+                lines.append(f"for (__j, __c) in ({img}).chars().enumerate() "
+                             f"{{ __g[{off} + __j] = __c; }}")
+        return "{ %s __g.into_iter().collect::<String>() }" % " ".join(lines)
 
-    def _group_fill(self, dg, code):
-        """Lines storing alphanumeric `code` into group dg as bytes: each
-        field takes its slice, numeric DISPLAY fields read it as digits."""
-        lines = [f"let __b: Vec<u8> = pad_str(&({code}), {dg['size']})"
+    def _group_fill(self, dg, code, ref=None):
+        """Lines storing alphanumeric `code` into group dg as bytes (or into
+        one element of a group table, when ref is ENT(I)): each field takes
+        its slice, numeric DISPLAY fields read it as digits."""
+        sub = ref is not None and ref.get("k") == "sub"
+        size = dg["esize"] if sub else dg["size"]
+        lines = [f"let __b: Vec<u8> = pad_str(&({code}), {size})"
                  ".chars().map(|__c| if (__c as u32) < 256 "
                  "{ __c as u32 as u8 } else { b'?' }).collect();"]
-        for lf in self.leaves_of(dg):
+        for lf, lr in self._elem_refs(ref or {"k": "var"}, dg):
             pic = lf.get("picinfo") or {}
             n = lf["esize"]
             off = lf["off"] - dg["off"]
@@ -3579,13 +3642,16 @@ class CodeGen:
                 val = f"__dec_zoned(&__b, __o, {n}, {signed})"
                 if lf["type"] == "f64":
                     val = f"(({val}) as f64 / {10 ** pic.get('dec', 0)}.0)"
-            if lf.get("occurs"):
+            if lr is None:
+                st = lf.get("stride", n)
                 lines.append(f"for __k in 0..{lf['occurs']} {{ "
-                             f"let __o = {off} + __k * {n}; "
+                             f"let __o = {off} + __k * {st}; "
                              f"ctx.{lf['field']}[__k] = {val}; }}")
             else:
-                lines.append(f"{{ let __o = {off}; "
-                             f"ctx.{lf['field']} = {val}; }}")
+                lines.append(f"{{ let __o = {off}; let __v = {val};")
+                lines.extend("    " + x for x in
+                             self.store(lr, "__v", lf["type"], lf))
+                lines.append("}")
         return lines
 
     def _same_shape(self, sg, dg):
@@ -3596,6 +3662,51 @@ class CodeGen:
                           tuple(sorted((lf.get("picinfo") or {}).items())))
                          for lf in self.leaves_of(g)]
         return sig(sg) == sig(dg)
+
+    def _elem_refs(self, ref, g):
+        """For a reference to group g -- whole, or one element of a group
+        table, ENT(I) -- its elementary items paired with the reference
+        that names each one's part: E-A(I) for an element, E-A for a plain
+        group, None for a whole table."""
+        sub = ref.get("k") == "sub"
+        if sub and not (g.get("occurs") or g.get("gocc")):
+            raise CobolError(f"{g['short']}: subscripted group item has no "
+                             "OCCURS clause")
+        out = []
+        for lf in self.leaves_of(g):
+            if sub:
+                out.append((lf, {"k": "sub", "name": lf["name"], "_it": lf,
+                                 "idx": ref["idx"], "line": ref.get("line")}))
+            elif lf.get("occurs"):
+                out.append((lf, None))
+            else:
+                out.append((lf, {"k": "var", "name": lf["name"], "_it": lf,
+                                 "line": ref.get("line")}))
+        return out
+
+    def _elem_copy(self, sref, sg, dref, dg):
+        """MOVE group TO group where either side is an element of a group
+        table, ENT(I): the elementary fields pairwise, like _group_copy."""
+        sl = self._elem_refs(sref, sg)
+        dl = self._elem_refs(dref, dg)
+        if len(sl) != len(dl):
+            raise CobolError(
+                f"MOVE {sg['short']} TO {dg['short']}: the groups have "
+                f"{len(sl)} and {len(dl)} elementary fields; cobol2rust "
+                "copies groups field-by-field, so both sides must match")
+        lines = []
+        for (s_it, sr), (d_it, dr) in zip(sl, dl):
+            if sr is None or dr is None:
+                raise CobolError(
+                    f"MOVE {sg['short']} TO {dg['short']}: a whole table "
+                    "cannot be moved into one table element")
+            sc, st = self.expr(sr)
+            if st == "str":
+                sc = f"({sc}).clone()"
+            lines.append("{")
+            lines.extend("    " + x for x in self.store(dr, sc, st, d_it))
+            lines.append("}")
+        return lines
 
     def _group_copy(self, sg, dg):
         """MOVE group TO group: copy the elementary fields pairwise, in
@@ -3635,9 +3746,9 @@ class CodeGen:
             if dit["type"] == "str":
                 dflt = f'pad_str("", {dit["len"]})'
             elif dit["type"] == "f64":
-                dflt = "0.0"
+                dflt = "0.0f64"
             else:
-                dflt = "0"
+                dflt = "0i64"
             if d is not None and d.get("k") == "sub":
                 return self.store(d, dflt, dit["type"], dit)
             return [f"ctx.{dit['field']} = vec![{dflt}; {dit['occurs']}];"]
@@ -4433,12 +4544,14 @@ class CodeGen:
                             "one source")
                     src = s["srcs"][0]
                     sg = self._group_of(src)
+                    elem = d.get("k") == "sub" or src.get("k") == "sub"
                     if sg is not None and self._same_shape(sg, dit):
                         # same layout: a pairwise copy is the byte move
-                        lines.extend(self._group_copy(sg, dit))
+                        lines.extend(self._elem_copy(src, sg, d, dit) if elem
+                                     else self._group_copy(sg, dit))
                         continue
                     if sg is not None:
-                        sc = self._group_image(sg)
+                        sc = self._group_image(sg, src)
                     else:
                         # an alphanumeric move into the group's bytes
                         img = self._alnum_image(src)
@@ -4446,7 +4559,7 @@ class CodeGen:
                             sc, st = img, "str"
                         else:
                             sc, st = self.expr(self._fill_fig(
-                                src, {"type": "str", "len": dit["size"]}))
+                                src, {"type": "str", "len": dit["esize"]}))
                         if st != "str":
                             if src.get("k") == "num" and st == "i64":
                                 sc = self.rust_str(str(abs(src["v"])))
@@ -4457,7 +4570,7 @@ class CodeGen:
                                     "integer")
                     lines.append("{")
                     lines.extend("    " + ln
-                                 for ln in self._group_fill(dit, sc))
+                                 for ln in self._group_fill(dit, sc, d))
                     lines.append("}")
                     continue
                 src = s["srcs"][0] if single else s["srcs"][j]
@@ -4468,7 +4581,7 @@ class CodeGen:
                             f"MOVE {sg['name']} TO {dit['name']}: a group "
                             "moves only to an alphanumeric item or a group")
                     # a group sends its bytes, as an alphanumeric item
-                    lines.extend(self.store(d, self._group_image(sg),
+                    lines.extend(self.store(d, self._group_image(sg, src),
                                             "str", dit))
                     continue
                 img = self._alnum_image(src) if dit["type"] == "str" \
@@ -4617,9 +4730,12 @@ class CodeGen:
                    + (" DESC" if s["dir"] == "desc" else ""), lines)
 
         elif k == "search":
-            tblit = self.item(s["tbl"])
+            tblit = self.item(s["tbl"], allow_group=True)
             if not tblit.get("occurs"):
                 raise CobolError("SEARCH: target item has no OCCURS clause")
+            if tblit["type"] == "group":
+                # a group table: its field tables all have its count
+                tblit = self.leaves_of(tblit)[0]
             vit = None
             if s.get("vary"):
                 vit = self.item(s["vary"])
@@ -4693,12 +4809,13 @@ class CodeGen:
                         dec = self.item(it)["dec"]
                     ops.append((code, t, pic, dec))
                     continue
-                for lf in self.leaves_of(g):
-                    if lf.get("occurs"):
+                for lf, lr in self._elem_refs(it, g):
+                    if lr is None:
                         raise CobolError(
                             f"DISPLAY {g['name']}: the group contains OCCURS "
                             "tables, which have no single display image")
-                    ops.append((f"ctx.{lf['field']}", lf["type"],
+                    code, _ = self.expr(lr)
+                    ops.append((code, lf["type"],
                                 lf.get("picinfo") or {}, lf.get("dec", 0)))
             fmt, args = [], []
             for code, t, pic, dec in ops:
@@ -5020,6 +5137,11 @@ class CodeGen:
             lines = []
             for d in s["dests"]:
                 dit = self.item(d, allow_group=True)
+                if dit["type"] == "group" and d.get("k") == "sub":
+                    # one element of a group table: INITIALIZE ENT(I)
+                    for lf, lr in self._elem_refs(d, dit):
+                        lines.extend(self._init_one(lf, lr))
+                    continue
                 if dit["type"] == "group":
                     # INITIALIZE of a group resets every elementary field
                     for lf in self.leaves_of(dit):

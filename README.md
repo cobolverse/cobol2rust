@@ -86,7 +86,7 @@ COPY members are found in `copy/`, the source directory, and `copylib/`
 | Area | Supported |
 |---|---|
 | **Division structure** | IDENTIFICATION, ENVIRONMENT, DATA (WORKING-STORAGE/LOCAL-STORAGE), PROCEDURE; period-scoped blocks |
-| **Data** | `01`–`49` level records, group items, `77`, numeric/alphabetic pictures incl. `V`, `S`, repetition counts and edit symbols, `VALUE` clauses |
+| **Data** | `01`–`49` level records, group items (also as tables: `OCCURS` on a group makes each field a table, and `ENT(I)` moves, initializes, displays and searches a whole element), `77`, numeric/alphabetic pictures incl. `V`, `S`, repetition counts and edit symbols, `VALUE` clauses |
 | **Arithmetic** | `ADD`/`SUBTRACT` (TO & FROM), `MULTIPLY`, `DIVIDE` (GIVING/REMAINDER), `COMPUTE` with `+ - * /`, parentheses, unary minus |
 | **MOVE** | single, broadcast (`MOVE ZEROS TO ...`), multi-item; truncation of overlong literals into `PIC X` fields |
 | **Conditionals** | `IF/ELSE IF/ELSE`, `EVALUATE` (TRUE/FALSE, expr & value forms, `ALSO`, `THRU`, `OTHER`), relational & boolean operators (`IS GREATER THAN`, `AND/OR/NOT`) |
