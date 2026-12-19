@@ -8306,10 +8306,11 @@ def count_programs(doc):
     return len(doc.get("programs") or [])
 
 
-def compile_path(path, parser="auto"):
+def compile_path(path, parser="auto", include=()):
     """Compile a source file. parser: "cobfront" (the shared front end; COPY
     and REPLACE are its job), "legacy" (the built-in parser and textual
-    COPY), or "auto" (cobfront when it is installed)."""
+    COPY), or "auto" (cobfront when it is installed). include: more
+    directories to search for COPY members (-I), cobfront only."""
     name = os.path.splitext(os.path.basename(path))[0]
     exe = find_cobfront() if parser != "legacy" else None
     if parser == "cobfront" and exe is None:
@@ -8317,7 +8318,7 @@ def compile_path(path, parser="auto"):
                          f"{COBFRONT_ENV}, or build ../cobfront "
                          "(cargo build --release)")
     if exe is not None:
-        return compile_json(cobfront_json(path, exe), name)
+        return compile_json(cobfront_json(path, exe, include), name)
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         src = f.read()
     src = expand_copies(src, os.path.dirname(os.path.abspath(path)))
@@ -8376,7 +8377,8 @@ def main(argv=None):
             if len(args.source) > 1:
                 raise CobolError("the classic backend compiles one source "
                                  "file; use --backend machine for several")
-            rust, prog = compile_path(args.source[0], args.parser)
+            rust, prog = compile_path(args.source[0], args.parser,
+                                          args.include)
     except CobolError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
