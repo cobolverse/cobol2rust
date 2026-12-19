@@ -3446,6 +3446,87 @@ class CodeGen:
         return [it for it in self.p.items
                 if it["type"] != "group" and g["name"] in it.get("parents", ())]
 
+    # -- a group as an alphanumeric item (cobol2rust#10) ---------------------
+    #
+    # Outside REDEFINES areas a group is a set of typed Rust fields, with no
+    # byte image. When a group is moved as a whole, it is an alphanumeric
+    # item made of its fields' DISPLAY bytes: _group_image builds those
+    # bytes, and _group_fill stores bytes back into the fields, using the
+    # offsets _layout gives every item.
+
+    def _leaf_image(self, lf, elem):
+        """Rust String: the DISPLAY bytes of one value `elem` of leaf lf."""
+        pic = lf.get("picinfo") or {}
+        n = lf["esize"]
+        if lf["type"] == "str":
+            return f"pad_str(&({elem}), {n})"
+        if lf.get("usage") == "comp3":
+            raise CobolError(f"{lf['name']}: a group holding the COMP-3 "
+                             "item moves only to a group of the same shape")
+        if pic.get("edit") is not None:
+            num = f"({elem}) as f64" if lf["type"] == "i64" else elem
+            return (f'pad_str(&__edit_fmt({num}, '
+                    f'"{expand_pic_parens(pic["edit"])}"), {n})')
+        signed = "true" if pic.get("signed") else "false"
+        if lf["type"] == "f64":
+            dec = pic.get("dec", 0)
+            elem = (f"((__trunc_f64({elem}, {dec}) * {10 ** dec}.0)"
+                    f".round() as i64)")
+        return f"__zoned_str(({elem}) as i64, {n}, {signed})"
+
+    def _group_image(self, g):
+        """Rust String: group g's bytes, field after field."""
+        parts = []
+        for lf in self.leaves_of(g):
+            if lf.get("occurs"):
+                img = self._leaf_image(lf, "*__e")
+                parts.append(f"ctx.{lf['field']}.iter().map(|__e| {img})"
+                             ".collect::<String>()")
+            else:
+                parts.append(self._leaf_image(lf, f"ctx.{lf['field']}"))
+        if not parts:
+            return '""'
+        return "format!(\"%s\", %s)" % ("{}" * len(parts), ", ".join(parts))
+
+    def _group_fill(self, dg, code):
+        """Lines storing alphanumeric `code` into group dg as bytes: each
+        field takes its slice, numeric DISPLAY fields read it as digits."""
+        lines = [f"let __b: Vec<u8> = pad_str(&({code}), {dg['size']})"
+                 ".chars().map(|__c| if (__c as u32) < 256 "
+                 "{ __c as u32 as u8 } else { b'?' }).collect();"]
+        for lf in self.leaves_of(dg):
+            pic = lf.get("picinfo") or {}
+            n = lf["esize"]
+            off = lf["off"] - dg["off"]
+            if lf["type"] == "str":
+                val = f"__dec_str(&__b, __o, {n})"
+            elif lf.get("usage") == "comp3" or pic.get("edit") is not None:
+                raise CobolError(
+                    f"MOVE to group {dg['name']}: its field {lf['name']} is "
+                    "COMP-3 or edited, which a byte move cannot fill yet")
+            else:
+                signed = "true" if pic.get("signed") else "false"
+                val = f"__dec_zoned(&__b, __o, {n}, {signed})"
+                if lf["type"] == "f64":
+                    val = f"(({val}) as f64 / {10 ** pic.get('dec', 0)}.0)"
+            if lf.get("occurs"):
+                lines.append(f"for __k in 0..{lf['occurs']} {{ "
+                             f"let __o = {off} + __k * {n}; "
+                             f"ctx.{lf['field']}[__k] = {val}; }}")
+            else:
+                lines.append(f"{{ let __o = {off}; "
+                             f"ctx.{lf['field']} = {val}; }}")
+        return lines
+
+    def _same_shape(self, sg, dg):
+        """Do two groups hold the same fields in the same layout? Then a
+        pairwise field copy is the same as a byte move."""
+        sig = lambda g: [(lf["type"], lf.get("esize"), lf.get("occurs"),
+                          lf.get("usage"), lf.get("off") - g["off"],
+                          tuple(sorted((lf.get("picinfo") or {}).items())))
+                         for lf in self.leaves_of(g)]
+        return sig(sg) == sig(dg)
+
     def _group_copy(self, sg, dg):
         """MOVE group TO group: copy the elementary fields pairwise, in
         declaration order, through the normal store conversion. Groups are
@@ -4218,24 +4299,50 @@ class CodeGen:
                     lines.extend(self.store(d, sc, st, dit))
                     continue
                 if dit["type"] == "group":
-                    # MOVE group TO group: pairwise elementary copy
                     if not single:
                         raise CobolError(
                             "MOVE: a group destination requires exactly "
                             "one source")
-                    sg = self._group_of(s["srcs"][0])
-                    if sg is None:
-                        raise CobolError(
-                            f"MOVE to {dit['name']}: a group item can only "
-                            "receive another group (MOVE group TO group)")
-                    lines.extend(self._group_copy(sg, dit))
+                    src = s["srcs"][0]
+                    sg = self._group_of(src)
+                    if sg is not None and self._same_shape(sg, dit):
+                        # same layout: a pairwise copy is the byte move
+                        lines.extend(self._group_copy(sg, dit))
+                        continue
+                    if sg is not None:
+                        sc = self._group_image(sg)
+                    else:
+                        # an alphanumeric move into the group's bytes
+                        img = self._alnum_image(src)
+                        if img is not None:
+                            sc, st = img, "str"
+                        else:
+                            sc, st = self.expr(self._fill_fig(
+                                src, {"type": "str", "len": dit["size"]}))
+                        if st != "str":
+                            if src.get("k") == "num" and st == "i64":
+                                sc = self.rust_str(str(abs(src["v"])))
+                            else:
+                                raise CobolError(
+                                    f"MOVE to group {dit['name']}: the "
+                                    "source must be alphanumeric or an "
+                                    "integer")
+                    lines.append("{")
+                    lines.extend("    " + ln
+                                 for ln in self._group_fill(dit, sc))
+                    lines.append("}")
                     continue
                 src = s["srcs"][0] if single else s["srcs"][j]
                 sg = self._group_of(src)
                 if sg is not None:
-                    raise CobolError(
-                        f"MOVE {sg['name']}: a group item has no single "
-                        "value; MOVE group TO group only")
+                    if dit["type"] != "str":
+                        raise CobolError(
+                            f"MOVE {sg['name']} TO {dit['name']}: a group "
+                            "moves only to an alphanumeric item or a group")
+                    # a group sends its bytes, as an alphanumeric item
+                    lines.extend(self.store(d, self._group_image(sg),
+                                            "str", dit))
+                    continue
                 img = self._alnum_image(src) if dit["type"] == "str" \
                     else None
                 if img is not None:
