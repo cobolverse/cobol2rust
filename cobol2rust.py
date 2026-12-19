@@ -1261,12 +1261,14 @@ class Parser:
             self.expect_word("BY")
             b = self.parse_item()
         giving = None
+        rounded = False
         if self.eat_word("GIVING"):
             giving = self.parse_item()
+            rounded = self.eat_word("ROUNDED")   # GIVING c ROUNDED REMAINDER r
         remainder = None
         if self.eat_word("REMAINDER"):
             remainder = self.parse_item()
-        rounded = self.eat_word("ROUNDED")
+        rounded = self.eat_word("ROUNDED") or rounded
         if giving is None:
             raise CobolError("DIVIDE: GIVING clause required in cobol2rust v1")
         return {"k": "divide", "a": a, "b": b, "giving": giving,
@@ -1276,11 +1278,14 @@ class Parser:
     def st_compute(self):
         self.next()
         dest = self.parse_item()
+        # the standard form is COMPUTE identifier ROUNDED = expr
+        # (cobol2rust#5); the old trailing ROUNDED is still accepted
+        rounded = self.eat_word("ROUNDED")
         if not (self.peek()[0] == "op" and self.peek()[1] == "="):
             raise CobolError(f"line {self.peek()[2]}: COMPUTE expects '=' after destination")
         self.next()
         expr = self.parse_expr()
-        rounded = self.eat_word("ROUNDED")
+        rounded = self.eat_word("ROUNDED") or rounded
         return {"k": "compute", "dest": dest, "expr": expr,
                 "rounded": rounded, "closed": False}
 
@@ -1457,6 +1462,7 @@ class Parser:
             negate = True
         selector = None if (truthy or negate) else self.parse_expr()
         arms = []            # (cond_node | None-for-OTHER, body)
+        stacked = []         # WHENs with no statements of their own
         period_closed = False
         while True:
             t = self.peek()
@@ -1482,11 +1488,21 @@ class Parser:
             self.next()
             if self.at_word("OTHER"):
                 self.next()
+                stacked = []
                 arms.append((None, self._eval_arm_body()))
                 continue
             conds, cops = self._eval_when_conds(selector, truthy, negate)
-            arms.append(({"k": "cond", "clauses": conds, "ops": cops},
-                          self._eval_arm_body()))
+            cnode = {"k": "cond", "clauses": conds, "ops": cops}
+            body = self._eval_arm_body()
+            if not body and self.at_word("WHEN"):
+                # WHEN 1 WHEN 2 stmt: "1 or 2 -> stmt" (cobol2rust#5)
+                stacked.append(cnode)
+                continue
+            if stacked:
+                cnode = {"k": "cond", "clauses": stacked + [cnode],
+                         "ops": ["OR"] * len(stacked)}
+                stacked = []
+            arms.append((cnode, body))
         if not arms:
             raise CobolError("EVALUATE: no WHEN clauses")
         node = None
@@ -3675,6 +3691,35 @@ class CodeGen:
         w = pic.get("indig", 0)
         return f"format!(\"{{:0{w}}}\", (({code}) as i64).unsigned_abs())"
 
+    def _string_image(self, node, code, t):
+        """A numeric sending item of STRING contributes its storage bytes,
+        not a formatted number (cobol2rust#5): PIC 9(6) holding 21208 sends
+        "021208", a V99 item sends its digits without a point, and a
+        negative signed item carries its sign in the last digit as GnuCOBOL
+        stores it ('0'..'9' -> 'p'..'y'). An edited item sends its edited
+        image. A numeric literal keeps its digits."""
+        if node.get("k") not in ("var", "sub"):
+            return code
+        it = self.item(node)
+        pic = it.get("picinfo") or {}
+        if pic.get("edit") is not None:
+            num = f"({code}) as f64" if t == "i64" else code
+            return (f'__edit_fmt({num}, '
+                    f'"{expand_pic_parens(pic["edit"])}")')
+        if it.get("usage") == "comp3":
+            raise CobolError(
+                f"line {node.get('line', '?')}: STRING of the COMP-3 item "
+                f"{it['name']} is not supported (it would send packed bytes)")
+        if pic.get("kind") not in ("int", "float"):
+            return code
+        dec = pic.get("dec", 0) if t == "f64" else 0
+        n = pic.get("indig", 0) + pic.get("dec", 0)
+        if t == "f64":
+            code = (f"((__trunc_f64({code}, {dec}) * {10 ** dec}.0)"
+                    f".round() as i64)")
+        signed = "true" if pic.get("signed") else "false"
+        return f"__zoned_str(({code}) as i64, {n}, {signed})"
+
     def _cmp_alnum(self, node, code, t):
         img = self._alnum_image(node)
         if img is not None:
@@ -4514,6 +4559,8 @@ class CodeGen:
             lines = ["let mut __sb = String::new();"]
             for (src, delim) in s["parts"]:
                 code, t = self.expr(src)
+                if t in ("i64", "f64"):
+                    code = self._string_image(src, code, t)
                 # always clone: ctx fields are String (not Copy) and must not move
                 code = f"({code}).to_string()"
                 if delim:
@@ -4983,6 +5030,13 @@ fn __enc_zoned(a: &mut [u8], off: usize, n: usize, v: i64, signed: bool) {
     if signed && v < 0 && n > 0 {
         a[off + n - 1] += 0x40;
     }
+}
+
+// The zoned DISPLAY image of a numeric item as text (STRING sends it).
+fn __zoned_str(v: i64, n: usize, signed: bool) -> String {
+    let mut a = vec![0u8; n];
+    __enc_zoned(&mut a, 0, n, v, signed);
+    a.iter().map(|&b| b as char).collect()
 }
 
 // Bytes that are not digits read as their low nibble (spaces as 0),
