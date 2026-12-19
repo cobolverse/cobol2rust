@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "cobfront"
 version = "0.1.0"
-source = "git+https://github.com/iladin/cobfront?rev=7a5587477a107ebdf71829153ea640938a4b4e45#7a5587477a107ebdf71829153ea640938a4b4e45"
+source = "git+https://github.com/iladin/cobfront?rev=da4cfa1ff7c1ada5d18f6bf7f19b379b8d9f7409#da4cfa1ff7c1ada5d18f6bf7f19b379b8d9f7409"
 
 [[package]]
 name = "cobol2rust-cobfront-pin"
