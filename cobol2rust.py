@@ -1205,6 +1205,9 @@ class Parser:
         if handler is None:
             raise CobolError(f"line {t[2]}: unsupported or unknown statement {w!r}")
         res = handler()
+        node = res[0] if isinstance(res, tuple) else res
+        if isinstance(node, dict):
+            node.setdefault("_srcpos", (0, t[2]))
         if isinstance(res, tuple):
             return res
         closed = bool(res.get("closed")) if isinstance(res, dict) else False
@@ -2213,6 +2216,7 @@ class CobfrontParser:
             raise CobolError("one program per source file is supported "
                              "(nested and multiple programs are not)")
         self._doc = doc
+        self.src_files = list(doc.get("files") or [])
 
     # -- helpers -------------------------------------------------------------
     @staticmethod
@@ -2716,6 +2720,7 @@ class CobfrontParser:
                            f"{t.upper()!r}")
         node = fn(s, line)
         node.setdefault("closed", False)
+        node.setdefault("_srcpos", (st["pos"].get("file", 0), line))
         return node
 
     def _st_move(self, s, line):
@@ -3254,6 +3259,11 @@ class CodeGen:
                 self.para_label[p["name"]] = None  # filled after id assignment
         self.out = []          # (id, comment, [lines])
         self._nid = 0
+        # --trace (cobrewind): where each numbered block came from
+        self.trace = False
+        self._cur_src = None
+        self.pc_src = {}       # id -> (file index, line) of its statement
+        self.pc_para = {}      # id -> paragraph name
         self.areas = []        # byte-storage areas for REDEFINES (_layout)
         self._layout()
 
@@ -4432,6 +4442,9 @@ class CodeGen:
         if isinstance(lines, str):
             lines = [lines]
         self.out.append((sid, comment, lines))
+        para = getattr(self, "_cur_para", None)
+        self.pc_src.setdefault(sid, self._cur_src)
+        self.pc_para.setdefault(sid, para["name"] if para else None)
 
     def compile(self):
         # drop empty implicit paragraphs (no name, no statements)
@@ -4447,6 +4460,7 @@ class CodeGen:
             # Return only if this paragraph ends the innermost active
             # PERFORM range; otherwise fall into the next paragraph (COBOL
             # semantics, and GnuCOBOL's).
+            self._cur_src = None
             ret = (f"if ret_stack.last().map_or(false, |&(_, e)| e == "
                    f"{p['end']}) {{ pc = ret_stack.pop().unwrap().0; }} "
                    f"else {{ pc = {nxt}; }}")
@@ -4477,6 +4491,14 @@ class CodeGen:
                 self.emit_stmt(s, stmts[i + 1]["id"])
 
     def emit_stmt(self, s, ft):
+        saved = self._cur_src
+        self._cur_src = s.get("_srcpos", saved)
+        try:
+            self._emit_stmt(s, ft)
+        finally:
+            self._cur_src = saved
+
+    def _emit_stmt(self, s, ft):
         k = s["k"]
         i = s["id"]
         if k == "move":
@@ -5350,29 +5372,284 @@ class CodeGen:
                 body.append(f"                {ln}")
             body.append(f"            }}")
         match_block = "\n".join(body)
+        hook = rw_end = rw_guard = ""
+        if self.trace:
+            struct += self._rewind_code()
+            hook = "\n        __rw_step(&ctx, pc, ret_stack.len());"
+            rw_end = "\n    __rw_end(&ctx, __rc);"
+            rw_guard = "\n    let __rw_guard = __RwGuard;\n    __rw_start(&ctx);"
 
         return PRELUDE + struct + """fn main() {
-    let mut ctx = __Ctx::new();
+    let mut ctx = __Ctx::new();%s
     let mut pc: usize = 0;
     let mut ret_stack: Vec<(usize, usize)> = Vec::new();
     let mut times: Vec<i64> = Vec::new();
     let mut __files: std::collections::HashMap<String, __FileState> =
         std::collections::HashMap::new();
     'prog: loop {
-        ctx.__sync();
+        ctx.__sync();%s
         match pc {
 %s
             _ => break 'prog,
         }
     }
     // STOP RUN / GOBACK end the run with RETURN-CODE as the exit status
-    let __rc = ctx.%s;
+    let __rc = ctx.%s;%s
     drop(__files);
     if __rc != 0 {
         std::process::exit(__rc as i32);
     }
 }
-""" % (match_block, self.items_by_name["RETURN-CODE"]["field"])
+""" % (rw_guard, hook, match_block,
+       self.items_by_name["RETURN-CODE"]["field"], rw_end)
+
+    # -- cobrewind: --trace ----------------------------------------------------
+    #
+    # A --trace build records its own run for cobrewind, the time-travel
+    # debugger (https://github.com/iladin/cobrewind), when the environment
+    # variable COBREWIND_TRACE names a file; without it the binary runs as
+    # usual. Before each statement the hook compares every field with a
+    # shadow copy and writes one JSON line for the statement that just ran:
+    # its block id, the PERFORM depth, the fields it changed (as text) and
+    # what it DISPLAYed. rewind_symbols() is the map that goes with it.
+
+    def _rewind_slots(self):
+        """(slot name, Rust value expr on `self`, Rust expr on `prev`, kind)
+        for every traced value: each element of a table is its own slot;
+        a REDEFINES area's bytes are one hex slot."""
+        slots = []
+        for it in self.p.items:
+            if it["type"] == "group":
+                continue
+            f = it["field"]
+            dec = (it.get("picinfo") or {}).get("dec", 0)
+            if it["type"] == "f64":
+                fmt = 'format!("{:.%d}", %%s)' % dec
+            elif it["type"] == "i64":
+                fmt = "%s.to_string()"
+            else:
+                fmt = "%s.clone()"
+            n = it.get("occurs")
+            if n:
+                for k in range(n):
+                    e = f"self.{f}[{k}]"
+                    slots.append((f"{it['name']}({k + 1})", e,
+                                  f"prev.{f}[{k}]", fmt % e))
+            else:
+                e = f"self.{f}"
+                slots.append((it["name"], e, f"prev.{f}", fmt % e))
+        for k, ar in enumerate(self.areas):
+            e = f"self.__area{k}"
+            slots.append((f"<area {k}>", e, f"prev.__area{k}",
+                          f"__rw_hex(&{e})"))
+        return slots
+
+    def _rewind_code(self):
+        slots = self._rewind_slots()
+        diff = "\n".join(
+            f"        if {e} != {pe} {{ w.push(({i}, {r})); {pe} = {e}.clone(); }}"
+            for i, (_, e, pe, r) in enumerate(slots))
+        alls = "\n".join(f"        w.push(({i}, {r}));"
+                         for i, (_, e, pe, r) in enumerate(slots))
+        return ("impl __Ctx {\n"
+                "    fn __rw_diff(&self, prev: &mut __Ctx, w: &mut Vec<(usize, String)>) {\n"
+                + diff + "\n    }\n"
+                "    fn __rw_all(&self, w: &mut Vec<(usize, String)>) {\n"
+                + alls + "\n    }\n}\n\n"
+                + REWIND_RUNTIME.replace("@PROG@", self.p.program or "?"))
+
+    def rewind_symbols(self):
+        """The map cobrewind reads beside a trace: traced slots, the data
+        items with their byte layout, and each block id's source line."""
+        slot_of = {}
+        for i, (name, *_rest) in enumerate(self._rewind_slots()):
+            slot_of[name] = i
+        items = []
+        for it in self.p.items:
+            pic = it.get("picinfo") or {}
+            d = {"name": it["name"], "short": it.get("short", it["name"]),
+                 "level": it.get("level"), "parents": list(it["parents"]),
+                 "line": it.get("line"), "type": it["type"],
+                 "pic": it.get("pic"), "usage": it.get("usage", "display"),
+                 "signed": bool(pic.get("signed")),
+                 "dec": pic.get("dec", 0), "edit": pic.get("edit"),
+                 "off": it.get("off"), "size": it.get("size"),
+                 "esize": it.get("esize"), "occurs": it.get("occurs"),
+                 "stride": it.get("stride", it.get("esize")),
+                 "redefines": it.get("redefines"), "area": it.get("area"),
+                 "special": bool(it.get("special"))}
+            if it["type"] != "group":
+                if it.get("occurs"):
+                    d["slot"] = slot_of[f"{it['name']}(1)"]
+                else:
+                    d["slot"] = slot_of[it["name"]]
+            items.append(d)
+        files = getattr(self.p, "src_files", None) or []
+        blocks = {}
+        for sid, comment, _lines in self.out:
+            src = self.pc_src.get(sid)
+            blocks[str(sid)] = {
+                "comment": comment, "para": self.pc_para.get(sid),
+                "file": src[0] if src else None,
+                "line": src[1] if src else None}
+        paras = [{"name": p["name"], "start": p.get("start"),
+                  "end": p.get("end"), "section": bool(p.get("section"))}
+                 for p in self.p.paragraphs]
+        return {"format": "cobrewind-symbols", "version": 1,
+                "program": self.p.program, "files": files,
+                "slots": [n for n, *_r in self._rewind_slots()],
+                "areas": [{"size": ar["size"]} for ar in self.areas],
+                "items": items, "blocks": blocks, "paragraphs": paras}
+
+
+REWIND_RUNTIME = r"""// cobrewind trace (--trace): set COBREWIND_TRACE=<file> to record this run.
+struct __Rewind {
+    out: std::io::BufWriter<std::fs::File>,
+    prev: __Ctx,
+    last: Option<(usize, usize)>,
+    steps: u64,
+    max: u64,
+    w: Vec<(usize, String)>,
+    o: String,
+}
+
+thread_local! {
+    static __RW: std::cell::RefCell<Option<__Rewind>> = std::cell::RefCell::new(None);
+}
+
+fn __rw_json(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+fn __rw_hex(a: &[u8]) -> String {
+    a.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn __rw_pairs(w: &[(usize, String)]) -> String {
+    let v: Vec<String> = w.iter().map(|(i, s)| format!("[{},{}]", i, __rw_json(s))).collect();
+    v.join(",")
+}
+
+fn __rw_start(ctx: &__Ctx) {
+    use std::io::Write;
+    let path = match std::env::var("COBREWIND_TRACE") {
+        Ok(p) if !p.is_empty() => p,
+        _ => return,
+    };
+    let f = match std::fs::File::create(&path) {
+        Ok(f) => f,
+        Err(e) => { eprintln!("cobrewind: cannot write {}: {}", path, e); return; }
+    };
+    let max = std::env::var("COBREWIND_MAX_STEPS").ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(5_000_000u64);
+    let mut out = std::io::BufWriter::with_capacity(1 << 16, f);
+    let mut w = Vec::new();
+    ctx.__rw_all(&mut w);
+    let _ = writeln!(out, "{{\"t\":\"hdr\",\"v\":1,\"prog\":{}}}", __rw_json("@PROG@"));
+    let _ = writeln!(out, "{{\"t\":\"init\",\"w\":[{}]}}", __rw_pairs(&w));
+    w.clear();
+    __RW.with(|r| *r.borrow_mut() = Some(__Rewind {
+        out, prev: ctx.clone(), last: None, steps: 0, max, w, o: String::new() }));
+}
+
+impl __Rewind {
+    // one line for the statement that just ran
+    fn flush_step(&mut self, ctx: &__Ctx) {
+        use std::io::Write;
+        if let Some((pc, d)) = self.last {
+            self.w.clear();
+            ctx.__rw_diff(&mut self.prev, &mut self.w);
+            let o = if self.o.is_empty() { String::new() }
+                    else { format!(",\"o\":{}", __rw_json(&self.o)) };
+            let _ = writeln!(self.out, "{{\"t\":\"s\",\"pc\":{},\"d\":{},\"w\":[{}]{}}}",
+                             pc, d, __rw_pairs(&self.w), o);
+            self.o.clear();
+            self.steps += 1;
+        }
+    }
+}
+
+fn __rw_step(ctx: &__Ctx, pc: usize, depth: usize) {
+    __RW.with(|r| {
+        let mut g = r.borrow_mut();
+        let stop = match g.as_mut() {
+            None => return,
+            Some(rw) => {
+                rw.flush_step(ctx);
+                rw.last = Some((pc, depth));
+                rw.steps >= rw.max
+            }
+        };
+        if stop {
+            use std::io::Write;
+            if let Some(mut rw) = g.take() {
+                let _ = writeln!(rw.out, "{{\"t\":\"trunc\",\"steps\":{}}}", rw.steps);
+                let _ = rw.out.flush();
+            }
+        }
+    });
+}
+
+fn __rw_out(s: &str) {
+    __RW.with(|r| if let Some(rw) = r.borrow_mut().as_mut() { rw.o.push_str(s); });
+}
+
+fn __rw_end(ctx: &__Ctx, rc: i64) {
+    use std::io::Write;
+    __RW.with(|r| if let Some(mut rw) = r.borrow_mut().take() {
+        // the loop ends on a block id no statement has (usize::MAX)
+        if rw.last.map_or(false, |l| l.0 != usize::MAX) {
+            rw.flush_step(ctx);
+        }
+        let _ = writeln!(rw.out, "{{\"t\":\"end\",\"rc\":{}}}", rc);
+        let _ = rw.out.flush();
+    });
+}
+
+// A panic (subscript out of range, ...) ends the trace at the statement
+// that was running: its line is the last "s" plus this one.
+struct __RwGuard;
+impl Drop for __RwGuard {
+    fn drop(&mut self) {
+        if !std::thread::panicking() { return; }
+        use std::io::Write;
+        let _ = __RW.try_with(|r| if let Ok(mut g) = r.try_borrow_mut() {
+            if let Some(mut rw) = g.take() {
+                let pc = rw.last.map(|l| l.0).unwrap_or(0);
+                let o = if rw.o.is_empty() { String::new() }
+                        else { format!(",\"o\":{}", __rw_json(&rw.o)) };
+                let _ = writeln!(rw.out, "{{\"t\":\"panic\",\"pc\":{}{}}}", pc, o);
+                let _ = rw.out.flush();
+            }
+        });
+    }
+}
+
+macro_rules! println {
+    () => {{ __rw_out("\n"); ::std::println!(); }};
+    ($($a:tt)*) => {{
+        let __s = format!($($a)*);
+        __rw_out(&__s);
+        __rw_out("\n");
+        ::std::println!("{}", __s);
+    }};
+}
+
+"""
 
 
 PRELUDE = """// Generated by cobol2rust -- DO NOT EDIT.
@@ -8237,17 +8514,28 @@ def expand_copies(src, base_dir, depth=0):
     return "\n".join(out)
 
 
-def compile_file(src, program_name=None):
-    """Compile COBOL text (COPY already expanded) with the built-in parser."""
+def _codegen(p, trace):
+    g = CodeGen(p)
+    g.trace = trace is not None
+    rust = g.compile()
+    if trace is not None:
+        trace.update(g.rewind_symbols())
+    return rust
+
+
+def compile_file(src, program_name=None, trace=None):
+    """Compile COBOL text (COPY already expanded) with the built-in parser.
+    trace: a dict to build a --trace program (cobrewind); it receives the
+    symbol map that goes with the program's traces."""
     p = Parser(src).parse_program()
-    return CodeGen(p).compile(), p.program or program_name
+    return _codegen(p, trace), p.program or program_name
 
 
-def compile_json(doc, program_name=None):
+def compile_json(doc, program_name=None, trace=None):
     """Compile cobfront's JSON AST (a dict: `cobfront parse --ext
     cobol2rust`, or the browser build's reply)."""
     p = CobfrontParser(doc).parse_program()
-    return CodeGen(p).compile(), p.program or program_name
+    return _codegen(p, trace), p.program or program_name
 
 
 def compile_machine(paths, entry=None, include=(), stack_mb=1024):
@@ -8306,7 +8594,7 @@ def count_programs(doc):
     return len(doc.get("programs") or [])
 
 
-def compile_path(path, parser="auto", include=()):
+def compile_path(path, parser="auto", include=(), trace=None):
     """Compile a source file. parser: "cobfront" (the shared front end; COPY
     and REPLACE are its job), "legacy" (the built-in parser and textual
     COPY), or "auto" (cobfront when it is installed). include: more
@@ -8318,11 +8606,18 @@ def compile_path(path, parser="auto", include=()):
                          f"{COBFRONT_ENV}, or build ../cobfront "
                          "(cargo build --release)")
     if exe is not None:
-        return compile_json(cobfront_json(path, exe, include), name)
+        return compile_json(cobfront_json(path, exe, include), name, trace)
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         src = f.read()
     src = expand_copies(src, os.path.dirname(os.path.abspath(path)))
-    return compile_file(src, name)
+    out = compile_file(src, name, trace)
+    if trace is not None:
+        # the built-in parser numbers the lines of the COPY-expanded text
+        trace["files"] = [path]
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            trace["copy_expanded"] = bool(re.search(r"\bCOPY\b", f.read(),
+                                                    re.I))
+    return out
 
 
 def main(argv=None):
@@ -8356,6 +8651,11 @@ def main(argv=None):
     ap.add_argument("--stack-mb", type=int, default=1024,
                     help="machine backend: stack for the COBOL call chain, "
                          "in MiB (recursive programs go deep)")
+    ap.add_argument("--trace", action="store_true",
+                    help="classic backend: build a program that records its "
+                         "run for cobrewind, the time-travel debugger, when "
+                         "COBREWIND_TRACE names a file; also writes "
+                         "<output>.rewind.json, the symbol map")
     ap.add_argument("--version", action="version", version=f"cobol2rust {__version__}")
     args = ap.parse_args(argv)
 
@@ -8370,7 +8670,12 @@ def main(argv=None):
                 if exe is not None and count_programs(
                         cobfront_json(args.source[0], exe, args.include)) > 1:
                     backend = "machine"
+        syms = {} if args.trace else None
         if backend == "machine":
+            if args.trace:
+                raise CobolError("--trace works with the classic backend "
+                                 "only so far (one program, --backend "
+                                 "classic)")
             rust, prog = compile_machine(args.source, args.entry,
                                          args.include, args.stack_mb)
         else:
@@ -8378,7 +8683,7 @@ def main(argv=None):
                 raise CobolError("the classic backend compiles one source "
                                  "file; use --backend machine for several")
             rust, prog = compile_path(args.source[0], args.parser,
-                                          args.include)
+                                      args.include, syms)
     except CobolError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
@@ -8388,6 +8693,13 @@ def main(argv=None):
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
         f.write(rust)
+    if syms is not None:
+        import json
+        syms["files"] = [os.path.abspath(f) for f in
+                         (syms.get("files") or [src0])]
+        with open(os.path.splitext(out)[0] + ".rewind.json", "w",
+                  encoding="utf-8") as f:
+            json.dump(syms, f, indent=1)
     print(f"compiled {' '.join(args.source)} -> {out}  (program {prog}, "
           f"{backend} backend)")
     if args.run:

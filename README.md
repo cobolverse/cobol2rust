@@ -36,6 +36,7 @@ $ python cobol2rust.py prog.cbl --run --rustc "rustup run stable rustc"   # cust
 | `--backend auto\|classic\|machine` | code generator (default `$COBOL2RUST_BACKEND` or `auto`: machine when there are several source files, several programs, or `--entry`; classic otherwise) |
 | `--entry NAME` | machine backend: the program (or `AS` name) the run starts in |
 | `-I DIR` | another directory to search for COPY members (repeatable) |
+| `--trace` | classic backend: the program records its run for [cobrewind](https://github.com/iladin/cobrewind), the time-travel debugger, when `COBREWIND_TRACE` names a file; also writes `<output>.rewind.json` |
 | `--version` | print version |
 
 ### Machine backend: several programs, one binary
@@ -80,6 +81,30 @@ lines, abbreviated conditions and `REPLACING` (docs/AUDIT.md).
 
 COPY members are found in `copy/`, the source directory, and `copylib/`
 (`.cbl`/`.cob`, and with cobfront `.cpy` too).
+
+### Recording a run: `--trace` (cobrewind)
+
+`--trace` builds a program that can record itself for
+[cobrewind](https://github.com/iladin/cobrewind), a time-travel debugger.
+With `COBREWIND_TRACE=<file>` set, the program writes one JSON line per
+statement it runs: the block id, the PERFORM depth, every field the statement
+changed (new value as text; a REDEFINES record's bytes as hex) and what it
+DISPLAYed. Without the variable it runs as a normal build.
+`<output>.rewind.json` maps block ids to source lines and paragraphs and
+holds every data item's byte layout. Classic backend only so far;
+`COBREWIND_MAX_STEPS` (default 5,000,000) caps a trace.
+
+```console
+$ python cobol2rust.py --trace examples/payroll.cbl -o build/payroll.rs
+$ rustc -O build/payroll.rs -o build/payroll
+$ COBREWIND_TRACE=build/payroll.trace build/payroll
+$ head -3 build/payroll.trace
+{"t":"hdr","v":1,"prog":"PAYROLL"}
+{"t":"init","w":[[0,"0"],[1,"alice     "],...]}
+{"t":"s","pc":0,"d":0,"w":[[1,"ACME CORP "]]}
+```
+
+`python tools/trace_check.py` checks every example this way (CI runs it).
 
 ## Supported subset
 
