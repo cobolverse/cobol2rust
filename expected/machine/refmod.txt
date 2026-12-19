@@ -1,0 +1,4 @@
+sub  GGGG
+rm   FFFF
+len  ABCDEF|ABCDEF|ABCDEF|ABCDEF
+mix  JJFH

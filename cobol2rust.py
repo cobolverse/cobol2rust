@@ -2124,14 +2124,17 @@ def find_cobfront():
     return None
 
 
-def cobfront_json(path, exe):
-    """Run cobfront on a source file; returns the parsed JSON."""
+def cobfront_json(path, exe, include=(), ext=True):
+    """Run cobfront on a source file; returns the parsed JSON. ext=False
+    reads standard COBOL only, as cobc does (the machine backend)."""
     import json
     base = os.path.dirname(os.path.abspath(path))
-    cmd = [exe, "parse", "--compact", "--ext", "cobol2rust"]
+    cmd = [exe, "parse", "--compact"] + (["--ext", "cobol2rust"] if ext else [])
     # COPY members: <dir>/copy, <dir>, <dir>/copylib (Parser's search path)
     for sub in ("copy", "copylib"):
         cmd += ["-I", os.path.join(base, sub)]
+    for d in include:
+        cmd += ["-I", d]
     r = subprocess.run(cmd + [path], capture_output=True, text=True,
                        encoding="utf-8", errors="replace")
     if not r.stdout.strip():
@@ -5261,6 +5264,2475 @@ fn __edit_fmt(v: f64, pic: &str) -> String {
 """
 
 
+# ---------------------------------------------------------------------------
+# The machine backend: byte-exact COBOL, many programs per source.
+#
+# The classic backend models each field as a typed Rust variable. That is
+# lovely for business COBOL and useless for code that treats storage as
+# bytes: REDEFINES over binary fields, reference modification with computed
+# offsets, EXTERNAL records shared between programs, CALL ... USING.
+# This backend lays every data item out in one byte array (`m.mem`), exactly
+# as GnuCOBOL would, and reads and writes fields through little helper
+# functions that know each USAGE's encoding. Every PROGRAM-ID becomes a Rust
+# function; CALL "x" is a function call; LOCAL-STORAGE frames and CALL
+# temporaries live on a stack at the top of the same byte array.
+#
+# It consumes cobfront's JSON AST directly.
+# ---------------------------------------------------------------------------
+
+
+
+class MachineError(CobolError):
+    pass
+
+
+def mdie(msg):
+    raise MachineError(msg)
+
+
+# --- small helpers ----------------------------------------------------------
+
+def m_rbytes(bs):
+    """A Rust byte-string literal."""
+    out = ['b"']
+    for b in bs:
+        c = chr(b)
+        if c == '"':
+            out.append('\\"')
+        elif c == '\\':
+            out.append('\\\\')
+        elif 32 <= b < 127:
+            out.append(c)
+        else:
+            out.append('\\x%02x' % b)
+    out.append('"')
+    return ''.join(out)
+
+
+def m_lit_bytes(lit):
+    k = lit['kind']
+    if k == 'Hex':
+        return bytes.fromhex(lit['value'])
+    if k in ('Alphanumeric', 'National'):
+        return lit['value'].encode('latin-1')
+    if k == 'Numeric':
+        return lit['value'].lstrip('+-').encode()
+    mdie('literal kind %s' % k)
+
+
+def m_lit_int(lit):
+    if lit['kind'] != 'Numeric':
+        mdie('expected a numeric literal, got %s' % lit['kind'])
+    v = lit['value']
+    if '.' in v:
+        mdie('decimal literals are not supported yet: %s' % v)
+    return int(v)
+
+
+def m_lit_scaled(lit, scale):
+    if lit['kind'] != 'Numeric':
+        mdie('expected a numeric literal, got %s' % lit['kind'])
+    v = lit['value']
+    neg = v.startswith('-')
+    v = v.lstrip('+-')
+    ip, _, fp = v.partition('.')
+    fp = (fp + '0' * scale)[:scale]
+    n = int((ip or '0') + fp)
+    return -n if neg else n
+
+
+M_FIG_BYTES = {'Zero': b'0', 'Space': b' ', 'HighValue': b'\xff',
+             'LowValue': b'\x00', 'Quote': b'"', 'Null': b'\x00'}
+
+
+def m_fig_byte(fig):
+    if fig not in M_FIG_BYTES:
+        mdie('figurative %s' % fig)
+    return M_FIG_BYTES[fig]
+
+
+M_BIN_WORDS = {'BINARY-CHAR': 1, 'BINARY-SHORT': 2, 'BINARY-LONG': 4,
+             'BINARY-DOUBLE': 8, 'BINARY-C-LONG': 8}
+
+# DISPLAY width of the native binary types (GnuCOBOL prints the digit count
+# of the largest value the field can hold).
+M_BIN_DIGITS = {1: 3, 2: 5, 4: 10, 8: 20}
+
+
+# --- data items -------------------------------------------------------------
+
+class MItem:
+    def __init__(self, e, parent):
+        self.e = e
+        self.name = e.get('name')
+        self.level = e['level']
+        self.parent = parent
+        self.children = []
+        self.conds = []          # 88-level children
+        self.redefines = e.get('redefines')
+        occ = e.get('occurs')
+        self.occurs = occ['max'] if occ else None
+        self.off = 0             # offset from the 01-level record start
+        self.size = 0
+        self.kind = None         # grp x bin pack disp idx edit
+        self.signed = False
+        self.digits = 0
+        self.region = None       # ('static', base) ('ls',) ('lk', n) ('ext', name)
+        self.record = None       # 01-level ancestor
+        self.dims = []           # [stride] for each OCCURS, outermost first
+        self.values = None       # 88-level: list of (from, thru)
+        self.trunc = False       # BINARY with a PICTURE: store mod 10^digits
+        self.be = False          # big-endian binary (COMP/BINARY with a PICTURE)
+        self.ebc = False         # -fsign=EBCDIC overpunch on signed DISPLAY numerics
+        self.scale = 0           # digits after the implied decimal point
+
+    def ancestors(self):
+        p = self.parent
+        while p is not None:
+            yield p
+            p = p.parent
+
+    def numeric(self):
+        return self.kind in ('bin', 'pack', 'disp', 'idx')
+
+
+def m_pic_expand(t):
+    out = []
+    i = 0
+    while i < len(t):
+        c = t[i]
+        if i + 1 < len(t) and t[i + 1] == '(':
+            j = t.index(')', i)
+            out.append(c * int(t[i + 2:j]))
+            i = j + 1
+        else:
+            out.append(c)
+            i += 1
+    return ''.join(out)
+
+
+def m_edit_frac_digits(p):
+    if '.' not in p and 'V' not in p:
+        return 0
+    i = min(p.index(c) for c in '.V' if c in p)
+    fl = next((c for c in '+-$' if p.count(c) > 1), '')
+    return sum(1 for c in p[i + 1:] if c in '9Z*' or (fl and c == fl))
+
+
+def m_edit_int_digits(p):
+    fl = next((c for c in '+-$' if p.count(c) > 1), None)
+    n = 0
+    first = True
+    for c in p:
+        if c in '.V':
+            break
+        if c in '9Z*':
+            n += 1
+        elif c == fl:
+            if first:
+                first = False
+            else:
+                n += 1
+    return n
+
+
+def m_pic_scale(it, pic):
+    s = pic.get('scale') or 0
+    if s < 0:
+        mdie('P scaling is not supported yet: %s' % it.name)
+    return s
+
+
+M_OPTS = {}   # per-program dialect options (cobc -f flags), set by lay_program
+
+
+def m_bin_size(dg):
+    if M_OPTS.get('binsize') == '2-4-8':
+        return 2 if dg <= 4 else 4 if dg <= 9 else 8 if dg <= 18 else 16
+    return 1 if dg <= 2 else 2 if dg <= 4 else 4 if dg <= 9 else 8 if dg <= 18 else 16
+
+
+def m_classify(it, inherited_usage):
+    e = it.e
+    usage = e.get('usage') or inherited_usage
+    pic = e.get('picture')
+    real_kids = [c for c in e.get('children') or [] if c['level'] != 88]
+    if real_kids and not pic:
+        it.kind = 'grp'
+        return usage
+    ut = usage.get('type') if usage else None
+    if ut == 'FixedBinary':
+        word = usage.get('word')
+        if word not in M_BIN_WORDS:
+            mdie('binary usage %s' % word)
+        it.kind = 'bin'
+        it.size = M_BIN_WORDS[word]
+        it.signed = usage.get('signed', True) is not False
+        it.digits = M_BIN_DIGITS[it.size]
+    elif ut in ('Binary', 'NativeBinary') and pic:
+        it.scale = m_pic_scale(it, pic)
+        dg = pic['digits']
+        it.kind = 'bin'
+        it.size = m_bin_size(dg)
+        if it.size == 16:
+            mdie('binary over 18 digits: %s' % it.name)
+        it.signed = bool(pic.get('signed'))
+        if ut == 'Binary':
+            it.digits = dg
+            it.trunc = not M_OPTS.get('notrunc')
+            it.be = it.size > 1
+        else:
+            it.digits = M_BIN_DIGITS[it.size]
+    elif ut == 'Index':
+        it.kind = 'idx'
+        it.size = 4
+        it.signed = True
+        it.digits = 9
+    elif ut == 'Packed':
+        if not pic:
+            mdie('COMP-3 without a PICTURE: %s' % it.name)
+        it.scale = m_pic_scale(it, pic)
+        it.kind = 'pack'
+        it.digits = pic['digits']
+        it.signed = bool(pic.get('signed'))
+        it.size = it.digits // 2 + 1
+    elif ut in (None, 'Display'):
+        if not pic:
+            mdie('elementary item without a PICTURE: %s' % it.name)
+        cat = pic['category']
+        if cat in ('Alphanumeric', 'Alphabetic', 'National'):
+            it.kind = 'x'
+            it.size = pic['size']
+        elif cat == 'Numeric':
+            it.scale = m_pic_scale(it, pic)
+            it.kind = 'disp'
+            it.digits = pic['digits']
+            it.signed = bool(pic.get('signed'))
+            it.ebc = it.signed and M_OPTS.get('sign') == 'EBCDIC'
+            it.size = pic['size']
+            if e.get('sign') is not None:
+                mdie('SIGN SEPARATE is not supported yet: %s' % it.name)
+        else:
+            it.kind = 'edit'
+            it.size = pic['size']
+            it.pic = m_pic_expand(pic.get('expanded') or pic['text']).upper()
+            it.digits = m_edit_int_digits(it.pic)
+            it.scale = m_edit_frac_digits(it.pic)
+    else:
+        mdie('USAGE %s is not supported yet (%s)' % (ut, it.name))
+    return usage
+
+
+def m_build_items(entries, parent, usage, out):
+    """Build Item trees for a list of data entries (one level)."""
+    items = []
+    for e in entries:
+        lvl = e['level']
+        if lvl == 66:
+            mdie('RENAMES is not supported yet')
+        it = MItem(e, parent)
+        if lvl == 88:
+            it.kind = 'cond'
+            it.values = [(cv.get('from'), cv.get('thru')) for cv in e.get('condition_values') or []]
+            if parent is None:
+                mdie('88-level %s without a parent' % it.name)
+            parent.conds.append(it)
+            out.append(it)
+            continue
+        sub_usage = m_classify(it, usage) if True else None
+        if e.get('children'):
+            it.children = m_build_items(e['children'], it, e.get('usage') or usage, out)
+            if it.kind != 'grp':
+                # an elementary item with only 88s under it
+                it.children = [c for c in it.children if c.kind != 'cond']
+        items.append(it)
+        out.append(it)
+    return items
+
+
+def m_layout(items, start):
+    """Assign offsets/sizes. Returns the end offset."""
+    pos = start
+    end = start
+    byname = {}
+    for it in items:
+        if it.redefines:
+            tgt = byname.get(it.redefines)
+            if tgt is None:
+                mdie('REDEFINES target %s not found' % it.redefines)
+            it.off = tgt.off
+        else:
+            it.off = pos
+        if it.kind == 'grp':
+            inner_end = m_layout(it.children, it.off)
+            it.size = inner_end - it.off
+        n = it.occurs or 1
+        span = it.size * n
+        if it.name:
+            byname[it.name] = it
+        if not it.redefines:
+            pos = it.off + span
+        end = max(end, it.off + span)
+    return max(end, pos)
+
+
+def m_finish(it, record, region, dims):
+    it.record = record
+    it.region = region
+    if it.occurs:
+        dims = dims + [it.size]
+    it.dims = dims
+    for c in it.children:
+        m_finish(c, record, region, dims)
+    for c in it.conds:
+        c.record = record
+        c.region = region
+        c.dims = dims
+
+
+# --- initial values ---------------------------------------------------------
+
+def m_enc_packed(v, digits, signed, size):
+    a = abs(v) % (10 ** digits)
+    s = str(a).rjust(size * 2 - 1, '0')
+    sign = 'F' if not signed else ('D' if v < 0 and a else 'C')
+    return bytes.fromhex(s + sign)
+
+
+def m_enc_display(v, digits, signed):
+    a = abs(v) % (10 ** digits)
+    s = bytearray(str(a).rjust(digits, '0').encode())
+    if signed and v < 0 and a:
+        s[-1] = (s[-1] & 0x0F) | 0x70
+    return bytes(s)
+
+
+def m_enc_num(it, v):
+    if it.kind in ('bin', 'idx'):
+        if not it.signed:
+            v = abs(v)
+        if it.trunc:
+            v = (abs(v) % 10 ** it.digits) * (-1 if v < 0 else 1)
+        return (v % (1 << (8 * it.size))).to_bytes(it.size, 'big' if it.be else 'little')
+    if it.kind == 'pack':
+        return m_enc_packed(v, it.digits, it.signed, it.size)
+    if it.kind == 'disp' and it.ebc:
+        a = abs(v) % (10 ** it.digits)
+        s = bytearray(str(a).rjust(it.digits, '0').encode())
+        d = s[-1] - 48
+        s[-1] = ord('}JKLMNOPQR'[d]) if v < 0 and a else ord('{ABCDEFGHI'[d])
+        return bytes(s)
+    if it.kind == 'disp':
+        return m_enc_display(v, it.digits, it.signed)
+    mdie('numeric encode for %s' % it.kind)
+
+
+def m_value_bytes(it, val):
+    """Bytes for a VALUE clause on item it."""
+    t = val['type']
+    if t == 'Literal':
+        lit = val['lit']
+        if it.numeric():
+            return m_enc_num(it, m_lit_scaled(lit, it.scale))
+        b = m_lit_bytes(lit)
+        return (b + b' ' * it.size)[:it.size]
+    if t == 'Figurative':
+        fb = m_fig_byte(val['fig'])
+        if it.numeric() and val['fig'] == 'Zero':
+            return m_enc_num(it, 0)
+        return fb * it.size
+    if t == 'AllLiteral':
+        b = m_lit_bytes(val['lit'])
+        return (b * (it.size // len(b) + 1))[:it.size]
+    mdie('VALUE of type %s' % t)
+
+
+def m_default_bytes(it):
+    if it.kind in ('x', 'edit'):
+        return b' ' * it.size
+    return m_enc_num(it, 0)
+
+
+def m_init_image(items, img, base):
+    """Write initial bytes for items (with base = record start in img)."""
+    for it in items:
+        if it.redefines:
+            continue
+        n = it.occurs or 1
+        for k in range(n):
+            off = base + it.off + k * it.size
+            val = it.e.get('value')
+            if it.kind == 'grp':
+                if val is not None:
+                    img[off:off + it.size] = m_value_bytes(it, val)
+                else:
+                    m_init_image(it.children, img, base + k * it.size)
+            else:
+                b = m_value_bytes(it, val) if val is not None else m_default_bytes(it)
+                img[off:off + it.size] = b
+
+
+# --- programs ---------------------------------------------------------------
+
+class MProg:
+    def __init__(self, p, idx):
+        self.p = p
+        self.idx = idx
+        self.name = p['name']
+        self.ext = p.get('external_name') or p['name']
+        self.fn = 'p%d' % idx
+        self.items = []            # all items, for name lookup
+        self.sym = {}
+        self.ls_size = 0
+        self.ls_image = None
+        self.ws_records = []
+        self.linkage = []          # 01 items in USING order
+        self.files = {}            # FD name -> dict
+
+
+def _m_names(it):
+    return it.name.upper() if it.name else None
+
+
+class Machine:
+    def __init__(self, doc, entry=None):
+        self.doc = doc
+        self.progs = []
+        self.externals = {}        # name -> (base, size, items)
+        self.static_size = 0
+        self.inits = []            # (base, bytes) for static init
+        self.files = []            # global file slots
+        self.entry = entry
+        progs = []
+
+        def collect(plist):
+            for p in plist:
+                progs.append(p)
+                collect(p.get('nested') or [])
+        collect(doc['programs'])
+        for i, p in enumerate(progs):
+            self.progs.append(MProg(p, i))
+        self.byext = {}
+        for pr in self.progs:
+            self.byext.setdefault(pr.ext, pr)
+            self.byext.setdefault(pr.name, pr)
+        # RETURN-CODE: a global BINARY-LONG
+        self.rc_addr = self.alloc(4)
+
+    def alloc(self, n, align=8):
+        base = (self.static_size + align - 1) // align * align
+        self.static_size = base + n
+        return base
+
+    # -- reachability: only programs CALLed (statically) from the entry ------
+    def reachable(self):
+        entry = self.byext.get(self.entry) if self.entry else self.progs[0]
+        if entry is None:
+            mdie('entry program %s not found' % self.entry)
+        self.entry_prog = entry
+        seen = set()
+        work = [entry]
+        while work:
+            pr = work.pop()
+            if pr.idx in seen:
+                continue
+            seen.add(pr.idx)
+            for name in m_calls_in(pr.p['procedure']):
+                tgt = self.byext.get(name)
+                if tgt is not None:
+                    work.append(tgt)
+        return [pr for pr in self.progs if pr.idx in seen]
+
+    def lay_program(self, pr):
+        global M_OPTS
+        M_OPTS = pr.p.get('_opts') or {}
+        d = pr.p['data']
+        out = []
+        # WORKING-STORAGE
+        ws = m_build_items(d.get('working_storage') or [], None, None, out)
+        sizes = {}
+        for rec in ws:
+            red = rec.redefines
+            rec.redefines = None
+            sizes[id(rec)] = m_layout([rec], 0)
+            rec.redefines = red
+        byname = {}
+        root = {}
+        for rec in ws:
+            if rec.redefines:
+                tgt = byname.get(rec.redefines.upper())
+                if tgt is None:
+                    mdie('REDEFINES target %s not found' % rec.redefines)
+                root[id(rec)] = root.get(id(tgt), tgt)
+            if rec.name:
+                byname[rec.name.upper()] = rec
+        need = {}
+        for rec in ws:
+            r = root.get(id(rec), rec)
+            need[id(r)] = max(need.get(id(r), 0), sizes[id(rec)])
+        bases = {}
+        for rec in ws:
+            end = sizes[id(rec)]
+            if id(rec) in root:
+                base = bases[id(root[id(rec)])]
+                m_finish(rec, rec, ('static', base), [])
+                continue
+            ext = rec.e.get('external')
+            end = need[id(rec)]
+            if ext:
+                key = (rec.name or '').upper()
+                if key in self.externals:
+                    base, size = self.externals[key]
+                    if size != end:
+                        mdie('EXTERNAL %s declared with two sizes' % key)
+                else:
+                    base = self.alloc(end)
+                    self.externals[key] = (base, end)
+            else:
+                base = self.alloc(end)
+                img = bytearray(end)
+                m_init_image([rec], img, 0)
+                self.inits.append((base, bytes(img)))
+            bases[id(rec)] = base
+            m_finish(rec, rec, ('static', base), [])
+        # FILE SECTION
+        for fd in d.get('files') or []:
+            recs = m_build_items(fd.get('records') or [], None, None, out)
+            size = 0
+            for rec in recs:
+                size = max(size, m_layout([rec], 0))
+            base = self.alloc(max(size, 1))
+            for rec in recs:
+                m_finish(rec, rec, ('static', base), [])
+            self.inits.append((base, b' ' * size))
+            slot = len(self.files)
+            self.files.append(fd['name'])
+            pr.files[fd['name'].upper()] = {'slot': slot, 'base': base, 'size': size}
+        # LOCAL-STORAGE: one frame
+        ls = m_build_items(d.get('local_storage') or [], None, None, out)
+        pos = 0
+        for rec in ls:
+            pos = (pos + 7) // 8 * 8
+            end = m_layout([rec], pos)
+            m_finish(rec, rec, ('ls',), [])
+            pos = end
+        pr.ls_size = pos
+        if pos:
+            img = bytearray(pos)
+            m_init_image(ls, img, 0)
+            pr.ls_image = bytes(img)
+        # LINKAGE
+        lk = m_build_items(d.get('linkage') or [], None, None, out)
+        using = pr.p['procedure'].get('using') or []
+        unames = []
+        for u in using:
+            if u.get('mode') not in (None, 'Reference', 'Value'):
+                mdie('PROCEDURE DIVISION USING BY %s is not supported yet' % u.get('mode'))
+            nm = u.get('name')
+            if isinstance(nm, dict):
+                nm = nm.get('name')
+            unames.append((nm or '').upper())
+        lkby = {}
+        for rec in lk:
+            red = rec.redefines
+            rec.redefines = None
+            m_layout([rec], 0)
+            rec.redefines = red
+            nm = (rec.name or '').upper()
+            if red:
+                tgt = lkby.get(red.upper())
+                if tgt is None:
+                    mdie('REDEFINES target %s not found' % red)
+                lkby[nm] = tgt
+                tn = (tgt.name or '').upper()
+                if tn in unames:
+                    m_finish(rec, rec, ('lk', unames.index(tn)), [])
+                else:
+                    m_finish(rec, rec, ('lkx',), [])
+                continue
+            lkby[nm] = rec
+            if nm in unames:
+                m_finish(rec, rec, ('lk', unames.index(nm)), [])
+            else:
+                m_finish(rec, rec, ('lkx',), [])
+        pr.nargs = len(unames)
+        pr.items = out
+        for it in out:
+            if it.name:
+                pr.sym.setdefault(it.name.upper(), []).append(it)
+
+    def lay_all(self, progs):
+        for pr in progs:
+            self.lay_program(pr)
+        self.static_size = (self.static_size + 15) // 16 * 16
+
+
+def m_calls_in(o):
+    """Literal CALL targets in a procedure (recursively)."""
+    out = []
+
+    def walk(x):
+        if isinstance(x, dict):
+            if x.get('type') == 'Call':
+                prog = x.get('program') or {}
+                if prog.get('type') == 'Literal':
+                    out.append(prog['lit']['value'])
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+    walk(o)
+    return out
+
+
+# --- code generation --------------------------------------------------------
+
+M_NUM_FUNCS = {'MOD', 'REM', 'INTEGER', 'INTEGER-PART', 'ORD', 'MIN', 'MAX',
+             'ABS', 'SIGN', 'LENGTH', 'BYTE-LENGTH', 'ORD-MIN', 'ORD-MAX',
+             'RANDOM', 'FACTORIAL', 'SUM'}
+M_ALNUM_FUNCS = {'CHAR', 'CONCATENATE', 'REVERSE', 'UPPER-CASE', 'LOWER-CASE',
+               'TRIM'}
+
+
+class MRef:
+    def __init__(self, item, addr, length, refmod):
+        self.item = item
+        self.addr = addr      # Rust usize expression
+        self.len = length     # Rust usize expression
+        self.refmod = refmod
+
+    def numeric(self):
+        return self.item.numeric() and not self.refmod
+
+
+def m_unwrap(e):
+    """Strip Operand/Expr wrappers down to a value or a binary node."""
+    while isinstance(e, dict) and e.get('type') in ('Operand', 'Expr', 'Paren'):
+        e = e.get('operand') or e.get('expr') or e.get('inner')
+    return e
+
+
+def m_block(b):
+    """Statement list of a block in any of cobfront's shapes."""
+    if b is None:
+        return []
+    if isinstance(b, list):
+        return [x['stmt'] if 'stmt' in x else x for x in b]
+    if isinstance(b, dict):
+        if 'body' in b:
+            return m_block(b['body'])
+        if b.get('type') in ('NextSentence',):
+            return [{'type': 'Continue'}]
+    mdie('block shape %r' % (b,))
+
+
+def m_para_stmts(para):
+    out = []
+    for sen in para.get('sentences') or []:
+        for st in sen.get('statements') or []:
+            out.append(st['stmt'] if 'stmt' in st else st)
+    return out
+
+
+class MGen:
+    def __init__(self, mach, pr):
+        self.m = mach
+        self.pr = pr
+        self.out = []
+        self.ind = 2
+        self.lbl = 0
+        self.loops = []          # inline PERFORM labels: (outer, body)
+        self.tmp = 0
+
+    # -- names -------------------------------------------------------------
+    def newtmp(self):
+        self.tmp += 1
+        return 't%d' % self.tmp
+
+    def emit(self, s):
+        self.out.append('    ' * self.ind + s)
+
+    def lookup(self, ident):
+        name = ident['name'].upper()
+        if name == 'RETURN-CODE':
+            return 'RC'
+        cands = self.pr.sym.get(name)
+        if not cands:
+            mdie('%s: unknown data name %s' % (self.pr.name, name))
+        quals = [q.upper() if isinstance(q, str) else q.get('name', '').upper()
+                 for q in ident.get('qualifiers') or []]
+        if quals:
+            ok = []
+            for it in cands:
+                anc = [a.name.upper() for a in it.ancestors() if a.name]
+                if all(q in anc for q in quals):
+                    ok.append(it)
+            cands = ok or cands
+        return cands[0]
+
+    def ref(self, ident):
+        it = self.lookup(ident)
+        if it == 'RC':
+            return MRef(M_RC_ITEM, str(self.m.rc_addr), '4', False)
+        if it.kind == 'cond':
+            mdie('condition name %s used as data' % it.name)
+        reg = it.region
+        const = it.off
+        base = ''
+        if reg[0] == 'static':
+            const += reg[1]
+        elif reg[0] == 'ls':
+            base = 'fb'
+        elif reg[0] == 'lk':
+            base = 'a[%d]' % reg[1]
+        else:
+            mdie('%s: LINKAGE item %s is not in PROCEDURE DIVISION USING' % (self.pr.name, it.name))
+        terms = []
+        subs = ident.get('subscripts') or []
+        if subs:
+            if len(subs) != len(it.dims):
+                mdie('%s: %s needs %d subscripts, has %d' % (self.pr.name, it.name, len(it.dims), len(subs)))
+            for sub, stride in zip(subs, it.dims):
+                if sub.get('type') != 'Expr':
+                    mdie('subscript shape %s' % sub.get('type'))
+                k = self.const_int(sub['expr'])
+                if k is not None:
+                    const += (k - 1) * stride
+                else:
+                    code = self.ival(sub['expr'])
+                    terms.append('(((%s) - 1) * %d) as usize' % (code, stride))
+        elif it.dims:
+            pass  # whole-table reference to the first element
+        length = str(it.size)
+        rm = ident.get('refmod')
+        if rm:
+            st = rm['start']
+            k = self.const_int(st)
+            if k is not None:
+                const += k - 1
+                rest = it.size - (k - 1)
+            else:
+                code = self.ivt(st)
+                terms.append('((%s) - 1) as usize' % code)
+                rest = None
+            if rm.get('length') is not None:
+                lk = self.const_int(rm['length'])
+                length = str(lk) if lk is not None else '((%s) as usize)' % self.ivt(rm['length'])
+            else:
+                if rest is None:
+                    length = '(%d - ((%s) - 1) as usize)' % (it.size, self.ivt(st))
+                else:
+                    length = str(rest)
+        parts = []
+        if base:
+            parts.append(base)
+        if const or not parts:
+            parts.append(str(const))
+        parts += terms
+        addr = ' + '.join(parts)
+        if len(parts) > 1:
+            addr = '(' + addr + ')'
+        return MRef(it, addr, length, bool(rm))
+
+    def const_int(self, e):
+        e = m_unwrap(e)
+        if isinstance(e, dict) and e.get('type') == 'Literal' and e['lit']['kind'] == 'Numeric':
+            v = e['lit']['value']
+            if re.fullmatch(r'[+-]?\d+', v):
+                return int(v)
+        return None
+
+    # -- numeric expressions ----------------------------------------------
+    def ivt(self, e):
+        """Integer expression with truncating division at each step, as
+        GnuCOBOL evaluates reference-modification start and length."""
+        u = m_unwrap(e)
+        t = u.get('type')
+        if t == 'Binary' and u['op'] in ('Add', 'Sub', 'Mul', 'Div'):
+            a = self.ivt(u['left'])
+            b = self.ivt(u['right'])
+            fn = {'Add': 'ad', 'Sub': 'sb', 'Mul': 'ml', 'Div': 'tdv'}[u['op']]
+            return '%s(%s, %s)' % (fn, a, b)
+        if t == 'Unary':
+            a = self.ivt(u.get('operand') or u.get('expr'))
+            return ('(-(%s))' if u.get('op') in ('Neg', 'Minus', '-') else '(%s)') % a
+        return self.ival(e)
+
+    def ival(self, e):
+        code, mode = self.num(e)
+        return code if mode == 'i' else 'qtr(%s)' % code
+
+    def num(self, e):
+        e = m_unwrap(e)
+        t = e.get('type')
+        if t == 'Literal':
+            v = e['lit'].get('value', '')
+            if e['lit']['kind'] == 'Numeric' and '.' in v:
+                neg = v.startswith('-')
+                v = v.lstrip('+-')
+                ip, fp = v.split('.', 1)
+                n = int((ip or '0') + fp)
+                return 'qn(%s%di128, %di128)' % ('-' if neg else '', n, 10 ** len(fp)), 'q'
+            return '%di128' % m_lit_int(e['lit']), 'i'
+        if t == 'LengthOf':
+            r = self.ref(e['ident'])
+            return '((%s) as i128)' % r.len, 'i'
+        if t == 'Figurative':
+            if e['fig'] == 'Zero':
+                return '0i128', 'i'
+            mdie('figurative %s in arithmetic' % e['fig'])
+        if t == 'Ident':
+            return self.rdv(self.ref(e['ident']))
+        if t == 'Binary':
+            a, ma = self.num(e['left'])
+            b, mb = self.num(e['right'])
+            op = e['op']
+            if op == 'Div':
+                return 'qdv(%s, %s)' % (self.q(a, ma), self.q(b, mb)), 'q'
+            if op == 'Pow':
+                if ma == 'i' and mb == 'i':
+                    return 'pw(%s, %s)' % (a, b), 'i'
+                mdie('fractional exponentiation')
+            fn = {'Add': 'ad', 'Sub': 'sb', 'Mul': 'ml'}.get(op)
+            if fn is None:
+                mdie('arithmetic operator %s' % op)
+            if ma == 'i' and mb == 'i':
+                return '%s(%s, %s)' % (fn, a, b), 'i'
+            return 'q%s(%s, %s)' % (fn, self.q(a, ma), self.q(b, mb)), 'q'
+        if t == 'Unary':
+            a, ma = self.num(e.get('operand') or e.get('expr'))
+            if e.get('op') in ('Neg', 'Minus'):
+                return ('sb(0, %s)' % a, 'i') if ma == 'i' else ('qsb(qi(0), %s)' % a, 'q')
+            if e.get('op') in ('Plus', 'Pos'):
+                return a, ma
+            mdie('unary %s' % e.get('op'))
+        if t == 'Function':
+            return self.numfunc(e['call'])
+        mdie('numeric expression of type %s' % t)
+
+    def q(self, code, mode):
+        return code if mode == 'q' else 'qi(%s)' % code
+
+    def numfunc(self, call):
+        name = call['name'].upper()
+        args = call.get('args') or []
+        if call.get('refmod'):
+            mdie('reference-modified FUNCTION %s' % name)
+        if name in ('MOD', 'REM'):
+            a, ma = self.num(args[0])
+            b, mb = self.num(args[1])
+            fn = 'fmod' if name == 'MOD' else 'frem'
+            if ma == 'i' and mb == 'i':
+                return '%s(%s, %s)' % (fn, a, b), 'i'
+            return 'q%s(%s, %s)' % (fn, self.q(a, ma), self.q(b, mb)), 'q'
+        if name in ('INTEGER', 'INTEGER-PART'):
+            a, ma = self.num(args[0])
+            if ma == 'i':
+                return a, 'i'
+            return ('qfl(%s)' if name == 'INTEGER' else 'qtr(%s)') % a, 'i'
+        if name == 'ABS':
+            a, ma = self.num(args[0])
+            return ('%s.abs()' % a, 'i') if ma == 'i' else ('qabs(%s)' % a, 'q')
+        if name in ('MIN', 'MAX'):
+            vals = [self.num(x) for x in args]
+            if all(mv == 'i' for _, mv in vals):
+                code = vals[0][0]
+                for c, _ in vals[1:]:
+                    code = '(%s).%s(%s)' % (code, name.lower(), c)
+                return code, 'i'
+            code = self.q(*vals[0])
+            for c, mv in vals[1:]:
+                code = 'q%s(%s, %s)' % (name.lower(), code, self.q(c, mv))
+            return code, 'q'
+        if name == 'ORD':
+            k, x = self.alnum(args[0])
+            return '(%s as i128 + 1)' % self.first_byte(k, x), 'i'
+        if name in ('LENGTH', 'BYTE-LENGTH'):
+            k, x = self.alnum(args[0])
+            if k == 'ref':
+                return '(%s as i128)' % x[1], 'i'
+            if k == 'lit':
+                return '%di128' % len(x), 'i'
+            if k == 'vec':
+                return '(%s.len() as i128)' % x, 'i'
+        mdie('FUNCTION %s is not supported yet' % name)
+
+    def first_byte(self, k, x):
+        if k == 'ref':
+            return 'm.mem[%s]' % x[0]
+        if k == 'lit' or k == 'all':
+            return '%du8' % (x[0] if x else 32)
+        if k == 'fig':
+            return '%du8' % x[0]
+        if k == 'vec':
+            return '%s[0]' % x
+        mdie('ORD of %s' % k)
+
+    def rd(self, r):
+        it = r.item
+        if r.refmod:
+            mdie('%s: numeric read of reference-modified %s' % (self.pr.name, it.name))
+        if (it.kind == 'bin' or it.kind == 'idx') and it.be:
+            return 'rbe(m, %s, %d, %s)' % (r.addr, it.size, 'true' if it.signed else 'false')
+        if it.kind == 'bin' or it.kind == 'idx':
+            return 'r%d%s(m, %s)' % (it.size, 's' if it.signed else 'u', r.addr)
+        if it.kind == 'pack':
+            return 'rp(m, %s, %d)' % (r.addr, it.size)
+        if it.kind == 'disp' and it.ebc:
+            return 'rdne(m, %s, %d)' % (r.addr, it.size)
+        if it.kind == 'disp':
+            return 'rdn(m, %s, %d, %s)' % (r.addr, it.size, 'true' if it.signed else 'false')
+        mdie('%s: %s (%s) used as a number' % (self.pr.name, it.name, it.kind))
+
+    def rdv(self, r):
+        it = r.item
+        code = self.rd(r)
+        if getattr(it, 'scale', 0):
+            return 'qn(%s, %di128)' % (code, 10 ** it.scale), 'q'
+        return code, 'i'
+
+    def rawval(self, r, v, mv, rnd):
+        """i128 code for the raw (scaled) integer that stores value v in r."""
+        s = getattr(r.item, 'scale', 0)
+        if not s:
+            return self.finish_val(v, mv, rnd)
+        if mv == 'i':
+            return 'ml(%s, %di128)' % (v, 10 ** s)
+        return ('qrnd(%s)' if rnd else 'qtr(%s)') % ('qml(%s, qi(%di128))' % (v, 10 ** s))
+
+    def wr(self, r, v):
+        """Statement storing i128 expression v (no size checks)."""
+        it = r.item
+        if it.kind == 'edit' and not r.refmod:
+            return 'wed(m, %s, %d, %s, %s);' % (r.addr, it.size, v, m_rbytes(it.pic.encode()))
+        if r.refmod or not it.numeric():
+            mdie('%s: numeric store into %s' % (self.pr.name, it.name))
+        if it.kind in ('bin', 'idx'):
+            if not it.signed:
+                v = '(%s).abs()' % v
+            if it.trunc:
+                v = '(%s) %% %di128' % (v, 10 ** it.digits)
+            if it.be:
+                return 'wbe(m, %s, %d, %s);' % (r.addr, it.size, v)
+            return 'wb(m, %s, %d, %s);' % (r.addr, it.size, v)
+        if it.kind == 'pack':
+            return 'wp(m, %s, %d, %d, %s, %s);' % (r.addr, it.size, it.digits, 'true' if it.signed else 'false', v)
+        if it.kind == 'disp' and it.ebc:
+            return 'wdne(m, %s, %d, %s);' % (r.addr, it.digits, v)
+        if it.kind == 'disp':
+            return 'wdn(m, %s, %d, %s, %s);' % (r.addr, it.digits, 'true' if it.signed else 'false', v)
+        mdie('store kind %s' % it.kind)
+
+    def fits(self, r, v):
+        it = r.item
+        if it.kind == 'edit':
+            return 'fdg(%s, %d)' % (v, it.digits)
+        if it.kind in ('bin', 'idx') and it.trunc:
+            return 'fdg(%s, %d)' % (v, it.digits)
+        if it.kind in ('bin', 'idx'):
+            if it.signed:
+                return 'fbs(%s, %d)' % (v, it.size)
+            return 'fbu((%s).abs(), %d)' % (v, it.size)
+        return 'fdg(%s, %d)' % (v, it.digits)
+
+    def is_num(self, e):
+        e = m_unwrap(e)
+        t = e.get('type')
+        if t == 'Literal':
+            return e['lit']['kind'] == 'Numeric'
+        if t == 'Ident':
+            it = self.lookup(e['ident'])
+            if it == 'RC':
+                return True
+            return it.kind != 'cond' and it.numeric() and not e['ident'].get('refmod')
+        if t in ('Binary', 'Unary', 'LengthOf'):
+            return True
+        if t == 'Function':
+            return e['call']['name'].upper() in M_NUM_FUNCS
+        return False
+
+    # -- alphanumeric operands ----------------------------------------------
+    def alnum(self, e):
+        """('ref',(addr,len)) | ('lit',bytes) | ('fig',bytes1) | ('all',bytes) | ('vec',code)"""
+        e = m_unwrap(e)
+        t = e.get('type')
+        if t == 'Literal':
+            return 'lit', m_lit_bytes(e['lit'])
+        if t == 'Figurative':
+            return 'fig', m_fig_byte(e['fig'])
+        if t == 'AllLiteral':
+            return 'all', m_lit_bytes(e['lit'])
+        if t == 'Ident':
+            r = self.ref(e['ident'])
+            if r.numeric() and r.item.kind != 'disp':
+                return 'vec', 'n2a(%s, %d)' % (self.rd(r), r.item.digits)
+            return 'ref', (r.addr, r.len)
+        if t == 'Function':
+            return 'vec', self.alfunc(e['call'])
+        mdie('alphanumeric operand of type %s' % t)
+
+    def bytes_code(self, k, x):
+        """A Rust &[u8]-typed expression for an alnum operand (not fig/all)."""
+        if k == 'ref':
+            return '&m.mem[%s..%s + %s]' % (x[0], x[0], x[1]) if x[1] != '0' else '&[][..]'
+        if k == 'lit':
+            return '&%s[..]' % m_rbytes(x)
+        if k == 'vec':
+            return '&%s[..]' % x
+        if k == 'fig' or k == 'all':
+            return '&%s[..]' % m_rbytes(x)
+        mdie('bytes of %s' % k)
+
+    def alfunc(self, call):
+        name = call['name'].upper()
+        args = call.get('args') or []
+        if name == 'CHAR':
+            v = self.ival(args[0])
+            code = 'vec![((%s) - 1) as u8]' % v
+        elif name == 'CONCATENATE':
+            parts = []
+            for a in args:
+                k, x = self.alnum(a)
+                parts.append(self.bytes_code(k, x))
+            code = '[%s].concat()' % ', '.join(parts)
+        elif name == 'REVERSE':
+            k, x = self.alnum(args[0])
+            code = '{ let mut v = (%s).to_vec(); v.reverse(); v }' % self.bytes_code(k, x)
+        elif name in ('UPPER-CASE', 'LOWER-CASE'):
+            k, x = self.alnum(args[0])
+            code = '(%s).to_ascii_%s()' % (self.bytes_code(k, x), 'uppercase' if name == 'UPPER-CASE' else 'lowercase')
+        else:
+            mdie('FUNCTION %s is not supported yet' % name)
+        rm = call.get('refmod')
+        if rm:
+            st = self.ival(rm['start'])
+            if rm.get('length') is not None:
+                ln = self.ival(rm['length'])
+                code = '{ let v = %s; let s = ((%s) - 1) as usize; v[s..s + (%s) as usize].to_vec() }' % (code, st, ln)
+            else:
+                code = '{ let v = %s; v[((%s) - 1) as usize..].to_vec() }' % (code, st)
+        return code
+
+    # -- conditions --------------------------------------------------------
+    def cond(self, c):
+        t = c.get('type')
+        if t == 'And':
+            return '(%s && %s)' % (self.cond(c['left']), self.cond(c['right']))
+        if t == 'Or':
+            return '(%s || %s)' % (self.cond(c['left']), self.cond(c['right']))
+        if t == 'Not':
+            return '!(%s)' % self.cond(c.get('cond') or c.get('inner'))
+        if t == 'Cond':
+            return self.cond(c['cond'])
+        if t == 'Relation':
+            return self.relation(c['left'], c['op'], c['right'])
+        if t == 'Name':
+            return self.condname(c['ident'])
+        if t == 'Paren':
+            return self.cond(c['inner'])
+        mdie('condition of type %s' % t)
+
+    def condname(self, ident):
+        name = ident['name'].upper()
+        cands = [it for it in self.pr.sym.get(name, []) if it.kind == 'cond']
+        if not cands:
+            mdie('%s: unknown condition %s' % (self.pr.name, name))
+        it = cands[0]
+        par = it.parent
+        pid = {'name': par.name, 'qualifiers': [], 'refmod': None,
+               'subscripts': ident.get('subscripts') or []}
+        tests = []
+        for frm, thru in it.values:
+            if thru is None:
+                tests.append(self.relation({'type': 'Ident', 'ident': pid}, 'Eq', frm))
+            else:
+                tests.append('(%s && %s)' % (
+                    self.relation({'type': 'Ident', 'ident': pid}, 'Ge', frm),
+                    self.relation({'type': 'Ident', 'ident': pid}, 'Le', thru)))
+        return '(' + ' || '.join(tests) + ')'
+
+    def relation(self, l, op, r):
+        ops = {'Eq': '==', 'Ne': '!=', 'Lt': '<', 'Le': '<=', 'Gt': '>', 'Ge': '>='}
+        if op not in ops:
+            mdie('relational operator %s' % op)
+        o = ops[op]
+        lu, ru = m_unwrap(l), m_unwrap(r)
+        lz = lu.get('type') == 'Figurative' and lu['fig'] == 'Zero'
+        rz = ru.get('type') == 'Figurative' and ru['fig'] == 'Zero'
+        ln, rn = self.is_num(lu) or lz, self.is_num(ru) or rz
+        if ln and rn:
+            a, ma = self.num(lu)
+            b, mb = self.num(ru)
+            if ma == 'i' and mb == 'i':
+                return '(%s %s %s)' % (a, o, b)
+            return '(qcmp(%s, %s) %s std::cmp::Ordering::Equal)' % (self.q(a, ma), self.q(b, mb), o)
+        # alphanumeric comparison
+        if ln and lu.get('type') != 'Ident' or rn and ru.get('type') != 'Ident':
+            # a numeric expression against text: compare its digits
+            pass
+        ka, xa = self.alnum(lu)
+        kb, xb = self.alnum(ru)
+        if ka in ('fig', 'all') and kb in ('fig', 'all'):
+            mdie('comparison of two figuratives')
+        if kb in ('fig', 'all'):
+            code = 'cmpall(%s, %s)' % (self.bytes_code(ka, xa), m_rbytes(xb))
+        elif ka in ('fig', 'all'):
+            code = 'cmpall(%s, %s).reverse()' % (self.bytes_code(kb, xb), m_rbytes(xa))
+        else:
+            code = 'cmpa(%s, %s)' % (self.bytes_code(ka, xa), self.bytes_code(kb, xb))
+        return '(%s %s std::cmp::Ordering::Equal)' % (code, o)
+
+    # -- statements --------------------------------------------------------
+    def stmts(self, lst):
+        for s in lst:
+            self.stmt(s)
+
+    def stmt(self, s):
+        t = s.get('type')
+        fn = getattr(self, 's_' + t, None)
+        if fn is None:
+            mdie('%s: statement %s is not supported yet' % (self.pr.name, t))
+        fn(s)
+
+    def s_Continue(self, s):
+        pass
+
+    def s_NextSentence(self, s):
+        mdie('NEXT SENTENCE is not supported yet')
+
+    def target_ident(self, t):
+        return t['ident'] if 'ident' in t and isinstance(t['ident'], dict) else t
+
+    def move_to(self, src, dident):
+        d = self.ref(dident)
+        su = m_unwrap(src)
+        st = su.get('type')
+        if d.item.kind == 'edit' and not d.refmod and (self.is_num(su) or st == 'Figurative' and su['fig'] == 'Zero'):
+            v, mv = self.num(su)
+            self.emit('{ let v = %s; %s }' % (self.rawval(d, v, mv, False), self.wr(d, 'v')))
+            return
+        if d.numeric():
+            if st == 'Figurative' and su['fig'] != 'Zero':
+                self.emit('fill(m, %s, %s, %d);' % (d.addr, d.len, m_fig_byte(su['fig'])[0]))
+                return
+            if not (self.is_num(su) or st == 'Figurative'):
+                k, x = self.alnum(su)
+                if k == 'lit' or k == 'ref' or k == 'vec':
+                    # alphanumeric to numeric: its digits, as GnuCOBOL does
+                    self.emit('{ let v = %s; %s }' % (self.rawval(d, 'a2n(%s)' % self.bytes_code(k, x), 'i', False), self.wr(d, 'v')))
+                    return
+                mdie('MOVE %s to numeric' % k)
+            v, mv = self.num(su)
+            self.emit('{ let v = %s; %s }' % (self.rawval(d, v, mv, False), self.wr(d, 'v')))
+            return
+        # alphanumeric destination
+        if st == 'Ident':
+            sr = self.ref(su['ident'])
+            if sr.numeric() and sr.item.kind != 'disp':
+                self.emit('{ let v = n2a(%s, %d); mvb(m, %s, %s, &v); }' % (self.rd(sr), sr.item.digits, d.addr, d.len))
+            elif sr.numeric() and sr.item.signed:
+                self.emit('{ let v = n2a(%s, %d); mvb(m, %s, %s, &v); }' % (self.rd(sr), sr.item.digits, d.addr, d.len))
+            else:
+                self.emit('{ let s = %s; let n = %s; let d = %s; let dn = %s; mv(m, d, dn, s, n); }' % (sr.addr, sr.len, d.addr, d.len))
+            return
+        k, x = self.alnum(su)
+        if k == 'lit':
+            self.emit('{ let d = %s; let dn = %s; mvb(m, d, dn, %s); }' % (d.addr, d.len, m_rbytes(x)))
+        elif k == 'fig':
+            self.emit('{ let d = %s; let dn = %s; fill(m, d, dn, %d); }' % (d.addr, d.len, x[0]))
+        elif k == 'all':
+            if len(x) == 1:
+                self.emit('{ let d = %s; let dn = %s; fill(m, d, dn, %d); }' % (d.addr, d.len, x[0]))
+            else:
+                self.emit('{ let d = %s; let dn = %s; fill_all(m, d, dn, %s); }' % (d.addr, d.len, m_rbytes(x)))
+        elif k == 'vec':
+            self.emit('{ let v = %s; let d = %s; let dn = %s; mvb(m, d, dn, &v); }' % (x, d.addr, d.len))
+        else:
+            mdie('MOVE from %s' % k)
+
+    def src_vec(self, e):
+        """Rust Vec<u8> expression copying an operand's bytes."""
+        k, x = self.alnum(e)
+        if k == 'vec':
+            return x
+        return '(%s).to_vec()' % self.bytes_code(k, x)
+
+    def s_String(self, s):
+        on, off = None, None
+        for h in s.get('handlers') or []:
+            if h.get('kind') not in ('Overflow', 'OnOverflow'):
+                mdie('%s handler on STRING' % h.get('kind'))
+            if h.get('not'):
+                off = m_block(h['body'])
+            else:
+                on = m_block(h['body'])
+        d = self.ref(self.target_ident(s['into']))
+        self.emit('{')
+        self.ind += 1
+        self.emit('let d = %s; let dn = (%s) as i128; let mut ov = false;' % (d.addr, d.len))
+        pr = None
+        if s.get('pointer'):
+            pr = self.ref(self.target_ident(s['pointer']))
+            self.emit('let mut p: i128 = %s;' % self.rd(pr))
+        else:
+            self.emit('let mut p: i128 = 1;')
+        self.emit("'st: loop {")
+        self.ind += 1
+        self.emit('if p < 1 || p > dn { ov = true; break \'st; }')
+        for src_ in s['sources']:
+            dl = src_.get('delimiter')
+            for item in src_['items']:
+                self.emit('{')
+                self.ind += 1
+                self.emit('let mut v: Vec<u8> = %s;' % self.src_vec(item))
+                if dl is not None:
+                    dk, dx = self.alnum(dl)
+                    if dk in ('fig', 'all'):
+                        dv = m_rbytes(dx)
+                    else:
+                        dv = self.bytes_code(dk, dx)
+                    self.emit('{ let dv = %s; if let Some(i) = find_sub(&v, &dv[..]) { v.truncate(i); } }' % dv)
+                self.emit('for b in v { if p > dn { ov = true; break \'st; } m.mem[d + (p - 1) as usize] = b; p += 1; }')
+                self.ind -= 1
+                self.emit('}')
+        self.emit("break 'st;")
+        self.ind -= 1
+        self.emit('}')
+        if pr is not None:
+            self.emit('{ let v = p; %s }' % self.wr(pr, 'v'))
+        self.emit('if ov {')
+        self.ind += 1
+        self.stmts(on or [])
+        self.ind -= 1
+        self.emit('} else {')
+        self.ind += 1
+        self.stmts(off or [])
+        self.ind -= 1
+        self.emit('}')
+        self.ind -= 1
+        self.emit('}')
+
+    def s_Inspect(self, s):
+        tgt = m_unwrap(s['target'])
+        if tgt.get('type') != 'Ident':
+            mdie('INSPECT of a %s' % tgt.get('type'))
+        r = self.ref(tgt['ident'])
+        if r.numeric() and r.item.kind != 'disp':
+            mdie('INSPECT of a binary item')
+        cv = s.get('converting')
+        if cv:
+            if cv.get('bounds'):
+                mdie('INSPECT CONVERTING with BEFORE/AFTER is not supported yet')
+            fk, fx = self.alnum(cv['from'])
+            tk, tx = self.alnum(cv['to'])
+            fb = m_rbytes(fx) if fk in ('fig', 'all') else self.bytes_code(fk, fx)
+            if tk in ('fig', 'all'):
+                tb = 'vec![%d; 256]' % tx[0]
+            else:
+                tb = '(%s).to_vec()' % self.bytes_code(tk, tx)
+            self.emit('{ let f = (%s).to_vec(); let t = %s; let d = %s; let n = %s; inspect_conv(m, d, n, &f, &t); }'
+                      % (fb, tb, r.addr, r.len))
+        for tl in s.get('tallying') or []:
+            c = self.ref(self.target_ident(tl['counter']))
+            for item in tl['items']:
+                if item.get('bounds'):
+                    mdie('INSPECT TALLYING with BEFORE/AFTER is not supported yet')
+                mode = item['mode']
+                if len(tl['items']) > 1 and mode != 'Characters':
+                    pass
+                if mode == 'Characters':
+                    cnt = '(%s) as i128' % r.len
+                else:
+                    vk, vx = self.alnum(item['value'])
+                    vb = m_rbytes(vx) if vk in ('fig', 'all') else self.bytes_code(vk, vx)
+                    fn = {'Leading': 'tally_lead', 'All': 'tally_all'}.get(mode)
+                    if fn is None:
+                        mdie('INSPECT TALLYING FOR %s' % mode)
+                    cnt = '{ let v = (%s).to_vec(); %s(&m.mem[%s..%s + %s], &v) }' % (vb, fn, r.addr, r.addr, r.len)
+                self.emit('{ let k = %s; let v = ad(%s, k); %s }' % (cnt, self.rd(c), self.wr(c, 'v')))
+        for rp in s.get('replacing') or []:
+            mdie('INSPECT REPLACING is not supported yet')
+
+    def s_Move(self, s):
+        if s.get('corresponding'):
+            mdie('MOVE CORRESPONDING is not supported yet')
+        for t in s['to']:
+            self.move_to(s['from'], self.target_ident(t))
+
+    def handlers(self, s, kind):
+        on, off = None, None
+        for h in s.get('handlers') or []:
+            if h.get('kind') != kind:
+                mdie('%s handler on %s' % (h.get('kind'), s.get('type')))
+            if h.get('not'):
+                off = m_block(h['body'])
+            else:
+                on = m_block(h['body'])
+        return on, off
+
+    def arith_store(self, s, pairs):
+        """pairs: [(target_ident, rounded, value_code, mode)] with SIZE ERROR."""
+        on, off = self.handlers(s, 'SizeError')
+        if on is None and off is None:
+            for ident, rnd, v, mv in pairs:
+                r = self.ref(ident)
+                v = self.rawval(r, v, mv, rnd)
+                self.emit('{ let v = %s; ovf_chk(); %s }' % (v, self.wr(r, 'v')))
+            return
+        self.emit('{')
+        self.ind += 1
+        self.emit('let mut se = false;')
+        for ident, rnd, v, mv in pairs:
+            r = self.ref(ident)
+            v = self.rawval(r, v, mv, rnd)
+            self.emit('ovf_clear(); let v = %s;' % v)
+            self.emit('if ovf_take() || !%s { se = true; } else { %s }' % (self.fits(r, 'v'), self.wr(r, 'v')))
+        self.emit('if se {')
+        self.ind += 1
+        self.stmts(on or [])
+        self.ind -= 1
+        self.emit('} else {')
+        self.ind += 1
+        self.stmts(off or [])
+        self.ind -= 1
+        self.emit('}')
+        self.ind -= 1
+        self.emit('}')
+
+    def finish_val(self, v, mv, rnd):
+        if mv == 'i':
+            return v
+        return ('qrnd(%s)' if rnd else 'qtr(%s)') % v
+
+    def s_Compute(self, s):
+        v, mv = self.num(s['expr'])
+        if len(s['targets']) > 1:
+            self.emit('{ let cv = %s;' % (v,))
+            self.ind += 1
+            v = 'cv'
+        self.arith_store(s, [(self.target_ident(t), t.get('rounded'), v, mv) for t in s['targets']])
+        if len(s['targets']) > 1:
+            self.ind -= 1
+            self.emit('}')
+
+    def sum_operands(self, ops):
+        code, mode = None, 'i'
+        for o in ops:
+            c, mc = self.num(o)
+            if code is None:
+                code, mode = c, mc
+            elif mode == 'i' and mc == 'i':
+                code = 'ad(%s, %s)' % (code, c)
+            else:
+                code, mode = 'qad(%s, %s)' % (self.q(code, mode), self.q(c, mc)), 'q'
+        return code, mode
+
+    def s_Add(self, s):
+        if s.get('corresponding'):
+            mdie('ADD CORRESPONDING is not supported yet')
+        a, ma = self.sum_operands(s['operands'])
+        pairs = []
+        if s.get('giving'):
+            for t in s['to']:
+                b, mb = self.num({'type': 'Ident', 'ident': self.target_ident(t)})
+                a, ma = (('ad(%s, %s)' % (a, b), 'i') if ma == 'i' and mb == 'i' else ('qad(%s, %s)' % (self.q(a, ma), self.q(b, mb)), 'q'))
+            for t in s['giving']:
+                pairs.append((self.target_ident(t), t.get('rounded'), a, ma))
+        else:
+            for t in s['to']:
+                ti = self.target_ident(t)
+                b, mb = self.num({'type': 'Ident', 'ident': ti})
+                if ma == 'i' and mb == 'i':
+                    pairs.append((ti, t.get('rounded'), 'ad(%s, %s)' % (b, a), 'i'))
+                else:
+                    pairs.append((ti, t.get('rounded'), 'qad(%s, %s)' % (self.q(b, mb), a), 'q'))
+        self.arith_store(s, pairs)
+
+    def s_Subtract(self, s):
+        if s.get('corresponding'):
+            mdie('SUBTRACT CORRESPONDING is not supported yet')
+        a, ma = self.sum_operands(s['operands'])
+        pairs = []
+        if s.get('giving'):
+            if len(s['from']) != 1:
+                mdie('SUBTRACT ... FROM a b GIVING')
+            b, mb = self.num({'type': 'Ident', 'ident': self.target_ident(s['from'][0])}) \
+                if 'ident' in s['from'][0] else self.num(s['from'][0])
+            v = ('sb(%s, %s)' % (b, a), 'i') if ma == 'i' and mb == 'i' else ('qsb(%s, %s)' % (self.q(b, mb), self.q(a, ma)), 'q')
+            for t in s['giving']:
+                pairs.append((self.target_ident(t), t.get('rounded'), v[0], v[1]))
+        else:
+            for t in s['from']:
+                ti = self.target_ident(t)
+                b, mb = self.num({'type': 'Ident', 'ident': ti})
+                if ma == 'i' and mb == 'i':
+                    pairs.append((ti, t.get('rounded'), 'sb(%s, %s)' % (b, a), 'i'))
+                else:
+                    pairs.append((ti, t.get('rounded'), 'qsb(%s, %s)' % (self.q(b, mb), a), 'q'))
+        self.arith_store(s, pairs)
+
+    def mulv(self, a, ma, b, mb):
+        if ma == 'i' and mb == 'i':
+            return 'ml(%s, %s)' % (a, b), 'i'
+        return 'qml(%s, %s)' % (self.q(a, ma), self.q(b, mb)), 'q'
+
+    def s_Multiply(self, s):
+        a, ma = self.num(s['operand'])
+        pairs = []
+        if s.get('giving'):
+            b, mb = self.num(s['by_operand'] if s.get('by_operand') else {'type': 'Ident', 'ident': self.target_ident(s['by'][0])})
+            v, mv = self.mulv(a, ma, b, mb)
+            for t in s['giving']:
+                pairs.append((self.target_ident(t), t.get('rounded'), v, mv))
+        else:
+            for t in s['by']:
+                ti = self.target_ident(t)
+                b, mb = self.num({'type': 'Ident', 'ident': ti})
+                v, mv = self.mulv(a, ma, b, mb)
+                pairs.append((ti, t.get('rounded'), v, mv))
+        self.arith_store(s, pairs)
+
+    def s_Divide(self, s):
+        # DIVIDE a BY b GIVING q [REMAINDER r]   (into=false)
+        # DIVIDE a INTO b [GIVING q]             (into=true)
+        a, ma = self.num(s['operand'])
+        b, mb = self.num(s['other'])
+        if s.get('into'):
+            dividend, divisor = (b, mb), (a, ma)
+        else:
+            dividend, divisor = (a, ma), (b, mb)
+        on, off = self.handlers(s, 'SizeError')
+        giving = s.get('giving') or []
+        if not giving:
+            if not s.get('into'):
+                mdie('DIVIDE BY without GIVING')
+            # DIVIDE a INTO b: b = b / a
+            other = m_unwrap(s['other'])
+            giving = [{'ident': other['ident'], 'rounded': None}] if other.get('type') == 'Ident' else []
+            giving += [t for t in (s.get('targets') or [])]
+        self.emit('{')
+        self.ind += 1
+        self.emit('let dd = %s; let dv = %s;' % (self.q(*dividend), self.q(*divisor)))
+        self.emit('ovf_clear(); let qv = qdv(dd, dv); let mut se = ovf_take();')
+        rem = s.get('remainder')
+        for t in giving:
+            r = self.ref(self.target_ident(t))
+            v = self.rawval(r, 'qv', 'q', t.get('rounded'))
+            self.emit('let gv = %s;' % v)
+            self.emit('if se || !%s { se = true; } else { %s }' % (self.fits(r, 'gv'), self.wr(r, 'gv')))
+        if rem:
+            rr = self.ref(rem)
+            # remainder = dividend - quotient(as stored) * divisor
+            qt = self.ref(self.target_ident(giving[0]))
+            self.emit('if !se { let rv = %s; %s }' % (self.rawval(rr, 'qsb(dd, qml(%s, dv))' % self.q(*self.rdv(qt)), 'q', False), self.wr(rr, 'rv')))
+        if on is None and off is None:
+            self.emit('if se { size_error_unhandled(); }')
+        else:
+            self.emit('if se {')
+            self.ind += 1
+            self.stmts(on or [])
+            self.ind -= 1
+            self.emit('} else {')
+            self.ind += 1
+            self.stmts(off or [])
+            self.ind -= 1
+            self.emit('}')
+        self.ind -= 1
+        self.emit('}')
+
+    def s_If(self, s):
+        self.emit('if %s {' % self.cond(s['cond']))
+        self.ind += 1
+        self.stmts(m_block(s.get('then')))
+        self.ind -= 1
+        other = s.get('otherwise') or s.get('else')
+        if other is not None and m_block(other):
+            self.emit('} else {')
+            self.ind += 1
+            self.stmts(m_block(other))
+            self.ind -= 1
+        self.emit('}')
+
+    def s_Evaluate(self, s):
+        subjects = s['subjects']
+        first = True
+        for w in s['whens']:
+            alts = []
+            for alt in w['conditions']:
+                tests = []
+                for subj, obj in zip(subjects, alt):
+                    tests.append(self.when_test(subj, obj))
+                tests = [x for x in tests if x != 'true'] or ['true']
+                alts.append(' && '.join(tests))
+            c = ' || '.join('(%s)' % a for a in alts)
+            self.emit(('if %s {' if first else '} else if %s {') % c)
+            first = False
+            self.ind += 1
+            self.stmts(m_block(w['body']))
+            self.ind -= 1
+        other = s.get('other')
+        if other is not None:
+            if first:
+                self.emit('{')
+            else:
+                self.emit('} else {')
+            self.ind += 1
+            self.stmts(m_block(other))
+            self.ind -= 1
+            self.emit('}')
+        elif not first:
+            self.emit('}')
+
+    def when_test(self, subj, obj):
+        st = subj.get('type')
+        ot = obj.get('type')
+        if ot == 'Any':
+            return 'true'
+        if st in ('True', 'False'):
+            if ot == 'Cond':
+                c = self.cond(obj['cond'])
+            elif ot == 'Value':
+                # cobfront may hand a bare condition name as a value
+                c = self.cond_from_value(obj['from'])
+            else:
+                mdie('WHEN %s under EVALUATE TRUE' % ot)
+            if obj.get('not'):
+                c = '!' + c
+            return c if st == 'True' else '!%s' % c
+        if ot == 'Value':
+            subj_e = subj.get('expr') or subj
+            if obj.get('thru') is not None:
+                c = '(%s && %s)' % (self.relation(subj_e, 'Ge', obj['from']), self.relation(subj_e, 'Le', obj['thru']))
+            else:
+                c = self.relation(subj_e, 'Eq', obj['from'])
+            return '!' + c if obj.get('not') else c
+        if ot in ('True', 'False') and st == 'Cond':
+            c = self.cond(subj['cond'])
+            return c if ot == 'True' else '!' + c
+        mdie('EVALUATE subject %s with WHEN %s' % (st, ot))
+
+    def cond_from_value(self, v):
+        v = m_unwrap(v)
+        if v.get('type') == 'Ident':
+            return self.condname(v['ident'])
+        mdie('WHEN value under EVALUATE TRUE')
+
+    def s_GoTo(self, s):
+        tg = [self.para_index(n) for n in s['targets']]
+        dep = s.get('depending')
+        if dep:
+            r = self.ref(dep)
+            self.emit('match %s {' % self.rd(r))
+            for k, p in enumerate(tg):
+                self.emit('    %d => { pc = %d; continue \'d; }' % (k + 1, p))
+            self.emit('    _ => {}')
+            self.emit('}')
+        else:
+            if len(tg) != 1:
+                mdie('GO TO with %d targets' % len(tg))
+            self.emit("pc = %d; continue 'd;" % tg[0])
+
+    def para_index(self, name):
+        key = name.upper() if isinstance(name, str) else name.get('name', '').upper()
+        if key in self.paras:
+            return self.paras[key]
+        if key in self.sections:
+            return self.sections[key][0]
+        mdie('%s: no paragraph %s' % (self.pr.name, key))
+
+    def range_of(self, tgt):
+        frm = tgt['from'].upper() if isinstance(tgt['from'], str) else tgt['from']['name'].upper()
+        thru = tgt.get('thru')
+        if frm in self.paras:
+            start = end = self.paras[frm]
+        elif frm in self.sections:
+            start, end = self.sections[frm]
+        else:
+            mdie('%s: no paragraph or section %s' % (self.pr.name, frm))
+        if thru:
+            thru = thru.upper() if isinstance(thru, str) else thru['name'].upper()
+            if thru in self.paras:
+                end = self.paras[thru]
+            elif thru in self.sections:
+                end = self.sections[thru][1]
+            else:
+                mdie('%s: no paragraph or section %s' % (self.pr.name, thru))
+        return start, end
+
+    def s_Perform(self, s):
+        kind = s['kind']
+        kt = kind['type']
+        tgt = s.get('target')
+        self.lbl += 1
+        lo, li = "'o%d" % self.lbl, "'i%d" % self.lbl
+
+        def body():
+            if tgt:
+                a, b = self.range_of(tgt)
+                self.emit('if let F::Back = %s_run(m, fb, a, %d, %d) { return F::Back; }' % (self.pr.fn, a, b))
+            else:
+                self.loops.append((lo, li))
+                self.emit('%s: loop {' % li)
+                self.ind += 1
+                self.stmts(m_block(s.get('body')))
+                self.emit('break %s;' % li)
+                self.ind -= 1
+                self.emit('}')
+                self.loops.pop()
+
+        if kt == 'Once':
+            if tgt:
+                body()
+            else:
+                self.emit('%s: loop {' % lo)
+                self.ind += 1
+                body()
+                self.emit('break %s;' % lo)
+                self.ind -= 1
+                self.emit('}')
+            return
+        if kt == 'Times':
+            self.emit('{ let mut n = %s;' % self.ival(kind['count']))
+            self.ind += 1
+            self.emit('%s: while n > 0 {' % lo)
+            self.ind += 1
+            body()
+            self.emit('n -= 1;')
+            self.ind -= 1
+            self.emit('}')
+            self.ind -= 1
+            self.emit('}')
+            return
+        if kt == 'Forever':
+            self.emit('%s: loop {' % lo)
+            self.ind += 1
+            body()
+            self.ind -= 1
+            self.emit('}')
+            return
+        if kt == 'Until':
+            c = self.cond(kind['cond'])
+            self.emit('%s: loop {' % lo)
+            self.ind += 1
+            if not kind.get('test_after'):
+                self.emit('if %s { break %s; }' % (c, lo))
+            body()
+            if kind.get('test_after'):
+                self.emit('if %s { break %s; }' % (c, lo))
+            self.ind -= 1
+            self.emit('}')
+            return
+        if kt == 'Varying':
+            cls = kind['clauses']
+            self.varying(cls, 0, kind.get('test_after'), body, lo)
+            return
+        mdie('PERFORM %s' % kt)
+
+    def varying(self, cls, k, test_after, body, lo):
+        c = cls[k]
+        var = c['var']
+        vident = var['ident'] if 'ident' in var and isinstance(var['ident'], dict) else var
+        self.move_to(c['from'], vident)
+        vr = self.ref(vident)
+        lab = lo if k == 0 else "'v%d_%d" % (self.lbl, k)
+        cond = self.cond(c['until'])
+        by, mb = self.num(c['by'])
+        if mb != 'i':
+            mdie('fractional VARYING step')
+        self.emit('%s: loop {' % lab)
+        self.ind += 1
+        if not test_after:
+            self.emit('if %s { break %s; }' % (cond, lab))
+        if k + 1 < len(cls):
+            self.varying(cls, k + 1, test_after, body, lo)
+        else:
+            body()
+        if test_after:
+            self.emit('if %s { break %s; }' % (cond, lab))
+        self.emit('{ let v = ad(%s, %s); %s }' % (self.rd(vr), by, self.wr(vr, 'v')))
+        self.ind -= 1
+        self.emit('}')
+
+    def s_Exit(self, s):
+        k = s['kind']
+        kt = k['type'] if isinstance(k, dict) else k
+        if kt == 'Perform':
+            if not self.loops:
+                mdie('EXIT PERFORM outside an inline PERFORM')
+            lo, li = self.loops[-1]
+            self.emit('break %s;' % (li if k.get('cycle') else lo))
+        elif kt == 'Paragraph':
+            self.emit('break \'p;')
+        elif kt == 'Section':
+            sec_end = self.cur_section_end
+            self.emit('{ if end == %d { return F::Done; } pc = %d; continue \'d; }' % (sec_end, sec_end + 1))
+        elif kt in ('Program', 'Function'):
+            # a no-op in the program the run started with, as in GnuCOBOL
+            self.emit('if m.depth > 0 { return F::Back; }')
+        elif kt in ('Plain', None, 'Exit'):
+            pass
+        else:
+            mdie('EXIT %s' % kt)
+
+    def s_GoBack(self, s):
+        if s.get('returning'):
+            mdie('GOBACK RETURNING is not supported yet')
+        self.emit('return F::Back;')
+
+    def s_Stop(self, s):
+        k = s['kind']
+        if k.get('type') != 'Run':
+            mdie('STOP %s' % k.get('type'))
+        if k.get('returning'):
+            v = self.ival(k['returning'])
+            self.emit('{ let v = %s; wb(m, %d, 4, v); }' % (v, self.m.rc_addr))
+        self.emit('m.stop();')
+
+    def s_Display(self, s):
+        err = 'true' if (s.get('upon') or '').upper() in ('SYSERR', 'STDERR') else 'false'
+        if s.get('upon') and err == 'false' and s['upon'].upper() not in ('SYSOUT', 'CONSOLE'):
+            mdie('DISPLAY UPON %s' % s['upon'])
+        for item in s['items']:
+            iu = m_unwrap(item)
+            t = iu.get('type')
+            if t == 'Ident':
+                r = self.ref(iu['ident'])
+                if r.numeric():
+                    it = r.item
+                    if it.scale:
+                        self.emit('{ let v = %s; m.wrv(%s, &dnums(v, %d, %s, %d)); }' % (self.rd(r), err, it.digits, 'true' if it.signed else 'false', it.scale))
+                    else:
+                        self.emit('{ let v = %s; m.wrv(%s, &dnum(v, %d, %s)); }' % (self.rd(r), err, it.digits, 'true' if it.signed else 'false'))
+                else:
+                    self.emit('{ let a = %s; let n = %s; m.wr(%s, a, n); }' % (r.addr, r.len, err))
+            elif t == 'Literal':
+                lit = iu['lit']
+                b = lit['value'].encode('latin-1') if lit['kind'] == 'Numeric' else m_lit_bytes(lit)
+                self.emit('m.wrv(%s, %s);' % (err, m_rbytes(b)))
+            elif t == 'Figurative':
+                self.emit('m.wrv(%s, %s);' % (err, m_rbytes(m_fig_byte(iu['fig']))))
+            elif t == 'AllLiteral':
+                self.emit('m.wrv(%s, %s);' % (err, m_rbytes(m_lit_bytes(iu['lit']))))
+            elif t == 'Function':
+                if iu['call']['name'].upper() in M_NUM_FUNCS:
+                    v = self.ival(iu)
+                    self.emit('{ let v = %s; m.wrv(%s, &dnum_any(v)); }' % (v, err))
+                else:
+                    self.emit('{ let v = %s; m.wrv(%s, &v); }' % (self.alfunc(iu['call']), err))
+            else:
+                mdie('DISPLAY of %s' % t)
+        if not s.get('no_advancing'):
+            self.emit('m.wrv(%s, b"\\n");' % err)
+
+    def s_Set(self, s):
+        act = s['action']
+        at = act['type']
+        for t in s['targets']:
+            tu = m_unwrap(t)
+            ident = tu['ident'] if tu.get('type') == 'Ident' else tu
+            if at == 'ToTrue':
+                name = ident['name'].upper()
+                cands = [it for it in self.pr.sym.get(name, []) if it.kind == 'cond']
+                if not cands:
+                    mdie('SET %s TO TRUE: not a condition name' % name)
+                it = cands[0]
+                frm = it.values[0][0]
+                pid = {'name': it.parent.name, 'qualifiers': [], 'refmod': None,
+                       'subscripts': ident.get('subscripts') or []}
+                self.move_to(frm, pid)
+            elif at == 'To':
+                v = act['value']
+                r = self.ref(ident)
+                if r.item.kind == 'idx' or r.numeric():
+                    self.emit('{ let v = %s; %s }' % (self.ival(v), self.wr(r, 'v')))
+                else:
+                    mdie('SET %s TO' % r.item.kind)
+            elif at in ('UpBy', 'DownBy'):
+                r = self.ref(ident)
+                v = self.ival(act['value'])
+                op = 'ad' if at == 'UpBy' else 'sb'
+                self.emit('{ let v = %s(%s, %s); %s }' % (op, self.rd(r), v, self.wr(r, 'v')))
+            else:
+                mdie('SET ... %s' % at)
+
+    def s_Call(self, s):
+        prog = m_unwrap(s['program'])
+        if prog.get('type') != 'Literal':
+            mdie('CALL of a data-name is not supported yet')
+        name = prog['lit']['value']
+        using = s.get('using') or []
+        if name in ('CBL_AND', 'CBL_OR', 'CBL_XOR'):
+            if len(using) != 3:
+                mdie('%s needs three arguments' % name)
+            sa = self.arg_addr(using[0]['value'])
+            da = self.arg_addr(using[1]['value'])
+            n = self.ival(using[2]['value'])
+            self.emit('{ let s = %s; let d = %s; let n = (%s) as usize; bop(m, %s, s, d, n); }' % (sa, da, n, {'CBL_AND': 0, 'CBL_OR': 1, 'CBL_XOR': 2}[name]))
+            return
+        if name == 'CBL_NOT':
+            if len(using) != 2:
+                mdie('CBL_NOT needs two arguments')
+            da = self.arg_addr(using[0]['value'])
+            n = self.ival(using[1]['value'])
+            self.emit('{ let d = %s; let n = (%s) as usize; for x in &mut m.mem[d..d + n] { *x = !*x; } }' % (da, n))
+            return
+        tgt = self.m.byext.get(name)
+        exc = None
+        for h in s.get('handlers') or []:
+            if h.get('kind') in ('Exception', 'Overflow') and not h.get('not'):
+                exc = m_block(h['body'])
+        if tgt is None:
+            if exc is not None:
+                self.stmts(exc)
+            else:
+                self.emit('nomod(m, %s);' % m_rbytes(name.encode()))
+            return
+        self.emit('{')
+        self.ind += 1
+        args = []
+        temps = False
+        for k, u in enumerate(using):
+            mode = u.get('mode') or 'Reference'
+            v = m_unwrap(u['value'])
+            if mode == 'Value' and v.get('type') != 'Ident':
+                mdie('CALL BY VALUE of a literal to a COBOL program')
+            if v.get('type') == 'Ident' and mode == 'Reference':
+                r = self.ref(v['ident'])
+                self.emit('let a%d = %s;' % (k, r.addr))
+            elif v.get('type') == 'Ident':
+                r = self.ref(v['ident'])
+                if not temps:
+                    self.emit('let mark = m.mem.len();')
+                    temps = True
+                self.emit('let a%d = { let v = m.mem[%s..%s + %s].to_vec(); m.push(&v) };' % (k, r.addr, r.addr, r.len))
+            else:
+                ka, xa = self.alnum(v)
+                if not temps:
+                    self.emit('let mark = m.mem.len();')
+                    temps = True
+                if ka in ('fig', 'all'):
+                    mdie('figurative CALL argument')
+                self.emit('let a%d = { let v = (%s).to_vec(); m.push(&v) };' % (k, self.bytes_code(ka, xa)))
+            args.append('a%d' % k)
+        rc = None
+        if s.get('returning'):
+            # CALL ... RETURNING puts the callee's RETURN-CODE in the target and
+            # leaves the caller's own RETURN-CODE as it was (GnuCOBOL does this)
+            rc = self.ref({'name': 'RETURN-CODE', 'qualifiers': [], 'subscripts': [], 'refmod': None})
+            self.emit('let rcsave = m.mem[%s..%s + %s].to_vec();' % (rc.addr, rc.addr, rc.len))
+        self.emit('m.depth += 1; %s(m, &[%s]); m.depth -= 1;' % (tgt.fn, ', '.join(args)))
+        if temps:
+            self.emit('m.mem.truncate(mark);')
+        if rc is not None:
+            rr = self.ref(self.target_ident(s['returning']))
+            self.emit('{ let v = %s; %s }' % (self.rawval(rr, self.rd(rc), 'i', False), self.wr(rr, 'v')))
+            self.emit('{ let d = %s; m.mem[d..d + %s].copy_from_slice(&rcsave); }' % (rc.addr, rc.len))
+        self.ind -= 1
+        self.emit('}')
+
+    def arg_addr(self, v):
+        v = m_unwrap(v)
+        if v.get('type') != 'Ident':
+            mdie('CBL_* argument must be a data item')
+        return self.ref(v['ident']).addr
+
+    # -- files -------------------------------------------------------------
+    def fileinfo(self, name):
+        f = self.pr.files.get(name.upper())
+        if f is None:
+            mdie('%s: unknown file %s' % (self.pr.name, name))
+        return f
+
+    def file_ctl(self, name):
+        for fc in self.pr.p.get('environment', {}).get('files') or []:
+            if fc['name'].upper() == name.upper():
+                return fc
+        mdie('no SELECT for %s' % name)
+
+    def status_store(self, name, code):
+        fc = self.file_ctl(name)
+        st = fc.get('file_status')
+        if st:
+            r = self.ref(st)
+            self.emit('{ let d = %s; mvb(m, d, 2, %s); }' % (r.addr, code))
+
+    def s_Open(self, s):
+        for ent in s['entries']:
+            if ent['mode'] != 'Input':
+                mdie('OPEN %s is not supported yet' % ent['mode'])
+            for f in ent['files']:
+                fi = self.fileinfo(f)
+                fc = self.file_ctl(f)
+                asg = fc.get('assign') or []
+                if fc.get('organization') not in ('Sequential', 'LineSequential', None):
+                    mdie('ORGANIZATION %s' % fc.get('organization'))
+                if asg and asg[0] == 'DYNAMIC':
+                    r = self.ref({'name': asg[1], 'qualifiers': [], 'refmod': None, 'subscripts': []})
+                    path = '&m.mem[%s..%s + %s].to_vec()' % (r.addr, r.addr, r.len)
+                else:
+                    nm = asg[0] if asg else f
+                    r = None
+                    for it in self.pr.sym.get(nm.upper(), []):
+                        r = self.ref({'name': nm, 'qualifiers': [], 'refmod': None, 'subscripts': []})
+                        break
+                    path = ('&m.mem[%s..%s + %s].to_vec()' % (r.addr, r.addr, r.len)) if r else m_rbytes(nm.encode()) + '.to_vec()'
+                self.emit('{ let p = %s; let ok = m.fopen(%d, &p); ' % (path, fi['slot']) + '}')
+                self.out[-1] = self.out[-1][:-1]
+                self.ind += 1
+                self.status_store_code(f, 'if ok { b"00" } else { b"35" }')
+                self.ind -= 1
+                self.emit('}')
+
+    def status_store_code(self, name, code):
+        fc = self.file_ctl(name)
+        st = fc.get('file_status')
+        if st:
+            r = self.ref(st)
+            self.emit('{ let d = %s; let c: &[u8] = %s; mvb(m, d, 2, c); }' % (r.addr, code))
+
+    def s_Close(self, s):
+        for f in s['files']:
+            fi = self.fileinfo(f)
+            self.emit('m.fclose(%d);' % fi['slot'])
+            self.status_store_code(f, 'b"00"')
+
+    def s_Read(self, s):
+        f = s['file']
+        fi = self.fileinfo(f)
+        if s.get('into'):
+            mdie('READ INTO is not supported yet')
+        on, off = self.handlers(s, 'AtEnd')
+        self.emit('if m.fread(%d, %d, %d) {' % (fi['slot'], fi['base'], fi['size']))
+        self.ind += 1
+        self.status_store_code(f, 'b"00"')
+        self.stmts(off or [])
+        self.ind -= 1
+        self.emit('} else {')
+        self.ind += 1
+        self.status_store_code(f, 'b"10"')
+        self.stmts(on or [])
+        self.ind -= 1
+        self.emit('}')
+
+    # -- program -----------------------------------------------------------
+    def program(self):
+        pr = self.pr
+        paras = []           # (name, stmts, section_index)
+        self.paras = {}
+        self.sections = {}
+        for si, sec in enumerate(pr.p['procedure'].get('sections') or []):
+            first = len(paras)
+            for pa in sec.get('paragraphs') or []:
+                nm = (pa.get('name') or '').upper()
+                if nm and nm not in self.paras:
+                    self.paras[nm] = len(paras)
+                paras.append((nm, m_para_stmts(pa), si))
+            if len(paras) == first:
+                paras.append(('', [], si))
+            snm = (sec.get('name') or '').upper()
+            if snm:
+                self.sections[snm] = (first, len(paras) - 1)
+        sec_ends = {}
+        for i, (_, _, si) in enumerate(paras):
+            sec_ends[si] = i
+        lines = []
+        self.out = []
+        self.ind = 3
+        for i, (nm, sts, si) in enumerate(paras):
+            self.cur_section_end = sec_ends[si]
+            self.emit('%d => {' % i)
+            self.ind += 1
+            self.emit("'p: loop {")
+            self.ind += 1
+            self.stmts(sts)
+            self.emit("break 'p;")
+            self.ind -= 1
+            self.emit('}')
+            self.emit('if end == %d { return F::Done; }' % i)
+            self.emit('pc = %d;' % (i + 1))
+            self.ind -= 1
+            self.emit('}')
+        body = self.out
+        L = []
+        L.append('fn %s_run(m: &mut M, fb: usize, a: &[usize], start: usize, end: usize) -> F {' % pr.fn)
+        L.append('    // %s (%s)' % (pr.name, pr.ext))
+        L.append('    let mut pc = start;')
+        L.append("    'd: loop {")
+        L.append('        match pc {')
+        L += body
+        L.append('            _ => return F::Done,')
+        L.append('        }')
+        L.append('    }')
+        L.append('}')
+        L.append('fn %s(m: &mut M, a: &[usize]) {' % pr.fn)
+        if pr.nargs:
+            L.append('    if a.len() < %d { arg_missing(%s); }' % (pr.nargs, m_rbytes(pr.ext.encode())))
+        L.append('    let mark = m.mem.len();')
+        if pr.ls_size:
+            if pr.ls_image and any(pr.ls_image):
+                L.append('    m.mem.extend_from_slice(%s);' % m_rbytes(pr.ls_image))
+            else:
+                L.append('    m.mem.resize(mark + %d, 0);' % pr.ls_size)
+        L.append('    let _ = %s_run(m, mark, a, 0, usize::MAX);' % pr.fn)
+        L.append('    m.mem.truncate(mark);')
+        L.append('}')
+        return L
+
+
+class _MRCItem:
+    kind = 'bin'
+    size = 4
+    signed = True
+    digits = 9
+    trunc = False
+    be = False
+    scale = 0
+    name = 'RETURN-CODE'
+
+    def numeric(self):
+        return True
+
+
+M_RC_ITEM = _MRCItem()
+
+
+def m_init_code(inits):
+    """Rust statements that write the static initial image."""
+    out = []
+    for base, img in inits:
+        i = 0
+        n = len(img)
+        while i < n:
+            b = img[i]
+            j = i
+            while j < n and img[j] == b:
+                j += 1
+            if b == 0 and j - i >= 1:
+                i = j
+                continue
+            if j - i >= 16:
+                out.append('    m.mem[%d..%d].fill(%d);' % (base + i, base + j, b))
+                i = j
+                continue
+            # a literal run until the next long fill or zero gap
+            k = i
+            while k < n:
+                c = img[k]
+                r = k
+                while r < n and img[r] == c:
+                    r += 1
+                if r - k >= 16 or (c == 0 and r - k >= 8):
+                    break
+                k = r
+            out.append('    m.mem[%d..%d].copy_from_slice(%s);' % (base + i, base + k, m_rbytes(img[i:k])))
+            i = k
+    return out
+
+
+def machine_generate(doc, entry=None, stack_mb=2048):
+    mach = Machine(doc, entry)
+    progs = mach.reachable()
+    mach.lay_all(progs)
+    parts = [MACHINE_RUNTIME.replace('@RC@', str(mach.rc_addr))]
+    parts.append('const STATIC: usize = %d;' % mach.static_size)
+    parts.append('const NFILES: usize = %d;' % len(mach.files))
+    parts.append('fn init(m: &mut M) {')
+    parts += m_init_code(mach.inits)
+    parts.append('}')
+    for pr in progs:
+        g = MGen(mach, pr)
+        parts += g.program()
+    parts.append(MACHINE_MAIN.replace('@ENTRY@', mach.entry_prog.fn).replace('@STACK@', str(stack_mb)))
+    return '\n'.join(parts) + '\n'
+
+
+MACHINE_MAIN = r'''
+fn main() {
+    let child = std::thread::Builder::new()
+        .stack_size(@STACK@ << 20)
+        .spawn(|| {
+            let mut m = M::new(STATIC, NFILES);
+            init(&mut m);
+            @ENTRY@(&mut m, &[]);
+            m.stop();
+        })
+        .unwrap();
+    let _ = child.join();
+    std::process::exit(1);
+}
+'''
+
+MACHINE_RUNTIME = r'''// Generated by cobol2rust (machine backend). Do not edit.
+#![allow(unused_mut, unused_variables, unused_labels, unreachable_code, non_snake_case,
+         dead_code, unused_assignments, unused_parens, unused_braces, unreachable_patterns,
+         clippy::all)]
+use std::io::{Read, Write};
+#[allow(unused_imports)]
+use std::convert::TryInto;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+static OVF: AtomicBool = AtomicBool::new(false);
+#[inline(always)] fn ovf() { OVF.store(true, Relaxed); }
+#[inline(always)] fn ovf_clear() { OVF.store(false, Relaxed); }
+#[inline(always)] fn ovf_take() -> bool { OVF.swap(false, Relaxed) }
+#[inline(always)] fn ovf_chk() { if OVF.load(Relaxed) { size_error_unhandled(); } }
+#[cold] fn size_error_unhandled() -> ! {
+    eprintln!("cobol2rust: arithmetic overflow (size error with no ON SIZE ERROR)");
+    std::process::exit(70)
+}
+#[cold] fn nomod(m: &mut M, name: &[u8]) {
+    let _ = m.out.flush();
+    eprintln!("libcob: error: module '{}' not found", String::from_utf8_lossy(name));
+    std::process::exit(1)
+}
+#[cold] fn arg_missing(name: &[u8]) -> ! {
+    eprintln!("cobol2rust: {} called with too few arguments", String::from_utf8_lossy(name));
+    std::process::exit(1)
+}
+
+enum F { Done, Back }
+
+pub struct M {
+    mem: Vec<u8>,
+    out: std::io::BufWriter<std::io::Stdout>,
+    files: Vec<Option<std::io::BufReader<std::fs::File>>>,
+    depth: usize,
+}
+
+impl M {
+    fn new(n: usize, nf: usize) -> M {
+        let mut files = Vec::new();
+        for _ in 0..nf { files.push(None); }
+        M { mem: vec![0u8; n], out: std::io::BufWriter::with_capacity(1 << 16, std::io::stdout()), files, depth: 0 }
+    }
+    fn stop(&mut self) -> ! {
+        let _ = self.out.flush();
+        let rc = r4s(self, @RC@) as i32;
+        std::process::exit(rc)
+    }
+    #[inline] fn push(&mut self, b: &[u8]) -> usize {
+        let a = self.mem.len();
+        self.mem.extend_from_slice(b);
+        a
+    }
+    fn wr(&mut self, err: bool, a: usize, n: usize) {
+        if err {
+            let _ = self.out.flush();
+            let _ = std::io::stderr().write_all(&self.mem[a..a + n]);
+        } else {
+            let M { mem, out, .. } = self;
+            let _ = out.write_all(&mem[a..a + n]);
+        }
+    }
+    fn wrv(&mut self, err: bool, b: &[u8]) {
+        if err {
+            let _ = self.out.flush();
+            let _ = std::io::stderr().write_all(b);
+        } else {
+            let _ = self.out.write_all(b);
+        }
+    }
+    fn fopen(&mut self, slot: usize, path: &[u8]) -> bool {
+        let p = String::from_utf8_lossy(path).trim_end_matches(|c| c == ' ' || c == '\0').to_string();
+        match std::fs::File::open(&p) {
+            Ok(f) => { self.files[slot] = Some(std::io::BufReader::new(f)); true }
+            Err(_) => false,
+        }
+    }
+    fn fclose(&mut self, slot: usize) { self.files[slot] = None; }
+    fn fread(&mut self, slot: usize, a: usize, n: usize) -> bool {
+        let M { mem, files, .. } = self;
+        let f = match files[slot].as_mut() { Some(f) => f, None => return false };
+        let mut got = 0;
+        while got < n {
+            match f.read(&mut mem[a + got..a + n]) {
+                Ok(0) => break,
+                Ok(k) => got += k,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        got == n
+    }
+}
+
+// --- binary fields: native little-endian -----------------------------------
+#[inline(always)] fn r1s(m: &M, a: usize) -> i128 { m.mem[a] as i8 as i128 }
+#[inline(always)] fn r1u(m: &M, a: usize) -> i128 { m.mem[a] as i128 }
+#[inline(always)] fn r2s(m: &M, a: usize) -> i128 { i16::from_le_bytes([m.mem[a], m.mem[a + 1]]) as i128 }
+#[inline(always)] fn r2u(m: &M, a: usize) -> i128 { u16::from_le_bytes([m.mem[a], m.mem[a + 1]]) as i128 }
+#[inline(always)] fn r4s(m: &M, a: usize) -> i128 { i32::from_le_bytes(m.mem[a..a + 4].try_into().unwrap()) as i128 }
+#[inline(always)] fn r4u(m: &M, a: usize) -> i128 { u32::from_le_bytes(m.mem[a..a + 4].try_into().unwrap()) as i128 }
+#[inline(always)] fn r8s(m: &M, a: usize) -> i128 { i64::from_le_bytes(m.mem[a..a + 8].try_into().unwrap()) as i128 }
+#[inline(always)] fn r8u(m: &M, a: usize) -> i128 { u64::from_le_bytes(m.mem[a..a + 8].try_into().unwrap()) as i128 }
+#[inline(always)] fn wb(m: &mut M, a: usize, n: usize, v: i128) {
+    let b = (v as u64).to_le_bytes();
+    m.mem[a..a + n].copy_from_slice(&b[..n]);
+}
+#[inline(always)] fn fbs(v: i128, n: usize) -> bool { let h = 1i128 << (8 * n - 1); v >= -h && v < h }
+#[inline(always)] fn fbu(v: i128, n: usize) -> bool { v >= 0 && v < (1i128 << (8 * n)) }
+const P10: [i128; 39] = {
+    let mut t = [1i128; 39];
+    let mut i = 1;
+    while i < 39 { t[i] = t[i - 1] * 10; i += 1; }
+    t
+};
+#[inline(always)] fn fdg(v: i128, d: usize) -> bool { if d >= 39 { true } else { v.unsigned_abs() < P10[d] as u128 } }
+
+// --- packed decimal ------------------------------------------------------------
+fn rp(m: &M, a: usize, n: usize) -> i128 {
+    let mut v: i128 = 0;
+    for i in 0..n {
+        let b = m.mem[a + i];
+        v = v * 10 + (b >> 4) as i128;
+        if i + 1 < n { v = v * 10 + (b & 15) as i128; }
+    }
+    if m.mem[a + n - 1] & 15 == 0xD { -v } else { v }
+}
+fn wp(m: &mut M, a: usize, n: usize, digits: usize, signed: bool, v: i128) {
+    let neg = v < 0;
+    let mut x = v.unsigned_abs();
+    if digits < 39 { x %= P10[digits] as u128; }
+    let sign = if !signed { 0xF } else if neg && x != 0 { 0xD } else { 0xC };
+    let mut nib = [0u8; 80];
+    let tot = n * 2;
+    nib[tot - 1] = sign;
+    let mut i = tot - 1;
+    while i > 0 { i -= 1; nib[i] = (x % 10) as u8; x /= 10; }
+    for k in 0..n { m.mem[a + k] = (nib[2 * k] << 4) | nib[2 * k + 1]; }
+}
+
+// --- zoned (display) numerics: trailing embedded sign, GnuCOBOL style ------
+fn rdn(m: &M, a: usize, n: usize, signed: bool) -> i128 {
+    let mut v: i128 = 0;
+    for i in 0..n { v = v * 10 + (m.mem[a + i] & 15) as i128; }
+    if signed && (m.mem[a + n - 1] & 0xF0) == 0x70 { -v } else { v }
+}
+fn wdn(m: &mut M, a: usize, digits: usize, signed: bool, v: i128) {
+    let neg = v < 0;
+    let mut x = v.unsigned_abs();
+    if digits < 39 { x %= P10[digits] as u128; }
+    let nz = x != 0;
+    let mut i = digits;
+    while i > 0 { i -= 1; m.mem[a + i] = b'0' + (x % 10) as u8; x /= 10; }
+    if signed && neg && nz { m.mem[a + digits - 1] = (m.mem[a + digits - 1] & 15) | 0x70; }
+}
+
+// --- arithmetic: exact, checked; overflow raises the size-error flag --------
+#[inline(always)] fn ad(a: i128, b: i128) -> i128 { match a.checked_add(b) { Some(v) => v, None => { ovf(); 0 } } }
+#[inline(always)] fn sb(a: i128, b: i128) -> i128 { match a.checked_sub(b) { Some(v) => v, None => { ovf(); 0 } } }
+#[inline(always)] fn ml(a: i128, b: i128) -> i128 { match a.checked_mul(b) { Some(v) => v, None => { ovf(); 0 } } }
+fn pw(a: i128, b: i128) -> i128 {
+    if b < 0 || b > u32::MAX as i128 { ovf(); return 0; }
+    match a.checked_pow(b as u32) { Some(v) => v, None => { ovf(); 0 } }
+}
+fn fmod(a: i128, b: i128) -> i128 {
+    if b == 0 { ovf(); return 0; }
+    let r = a % b;
+    if r != 0 && ((r < 0) != (b < 0)) { r + b } else { r }
+}
+fn tdv(a: i128, b: i128) -> i128 { if b == 0 { ovf(); 0 } else { a / b } }
+fn frem(a: i128, b: i128) -> i128 { if b == 0 { ovf(); 0 } else { a % b } }
+
+// rationals, for expressions with division
+#[derive(Clone, Copy)] struct Q(i128, i128);
+fn gcd(mut a: i128, mut b: i128) -> i128 { a = a.abs(); b = b.abs(); while b != 0 { let t = a % b; a = b; b = t; } a }
+fn qn(n: i128, d: i128) -> Q {
+    if d == 0 { ovf(); return Q(0, 1); }
+    let g = gcd(n, d);
+    let (mut n, mut d) = if g > 1 { (n / g, d / g) } else { (n, d) };
+    if d < 0 { n = -n; d = -d; }
+    Q(n, d)
+}
+#[inline(always)] fn qi(a: i128) -> Q { Q(a, 1) }
+fn qad(a: Q, b: Q) -> Q { if a.1 == 1 && b.1 == 1 { return Q(ad(a.0, b.0), 1); } qn(ad(ml(a.0, b.1), ml(b.0, a.1)), ml(a.1, b.1)) }
+fn qsb(a: Q, b: Q) -> Q { if a.1 == 1 && b.1 == 1 { return Q(sb(a.0, b.0), 1); } qn(sb(ml(a.0, b.1), ml(b.0, a.1)), ml(a.1, b.1)) }
+fn qml(a: Q, b: Q) -> Q { qn(ml(a.0, b.0), ml(a.1, b.1)) }
+fn qdv(a: Q, b: Q) -> Q { if b.0 == 0 { ovf(); return Q(0, 1); } qn(ml(a.0, b.1), ml(a.1, b.0)) }
+fn qtr(a: Q) -> i128 { a.0 / a.1 }
+fn qfl(a: Q) -> i128 { let t = a.0 / a.1; if a.0 % a.1 != 0 && a.0 < 0 { t - 1 } else { t } }
+fn qrnd(a: Q) -> i128 {
+    let t = a.0 / a.1; let r = (a.0 % a.1).abs();
+    if r * 2 >= a.1 { if a.0 < 0 { t - 1 } else { t + 1 } } else { t }
+}
+fn qabs(a: Q) -> Q { Q(a.0.abs(), a.1) }
+fn qcmp(a: Q, b: Q) -> std::cmp::Ordering { ml(a.0, b.1).cmp(&ml(b.0, a.1)) }
+fn qmin(a: Q, b: Q) -> Q { if qcmp(b, a) == std::cmp::Ordering::Less { b } else { a } }
+fn qmax(a: Q, b: Q) -> Q { if qcmp(b, a) == std::cmp::Ordering::Greater { b } else { a } }
+fn qfmod(a: Q, b: Q) -> Q { if b.0 == 0 { ovf(); return Q(0, 1); } qsb(a, qml(b, qi(qfl(qdv(a, b))))) }
+fn qfrem(a: Q, b: Q) -> Q { if b.0 == 0 { ovf(); return Q(0, 1); } qsb(a, qml(b, qi(qtr(qdv(a, b))))) }
+
+// --- alphanumeric moves and comparisons ------------------------------------
+#[inline] fn mv(m: &mut M, d: usize, dn: usize, s: usize, sn: usize) {
+    let k = dn.min(sn);
+    m.mem.copy_within(s..s + k, d);
+    if dn > k { m.mem[d + k..d + dn].fill(b' '); }
+}
+#[inline] fn mvb(m: &mut M, d: usize, dn: usize, s: &[u8]) {
+    let k = dn.min(s.len());
+    m.mem[d..d + k].copy_from_slice(&s[..k]);
+    if dn > k { m.mem[d + k..d + dn].fill(b' '); }
+}
+#[inline] fn fill(m: &mut M, d: usize, dn: usize, b: u8) { m.mem[d..d + dn].fill(b); }
+fn fill_all(m: &mut M, d: usize, dn: usize, p: &[u8]) { for i in 0..dn { m.mem[d + i] = p[i % p.len()]; } }
+fn cmpa(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = if i < a.len() { a[i] } else { b' ' };
+        let y = if i < b.len() { b[i] } else { b' ' };
+        if x != y { return x.cmp(&y); }
+    }
+    std::cmp::Ordering::Equal
+}
+fn edit(v: i128, p: &[u8]) -> Vec<u8> {
+    let neg = v < 0;
+    let n = p.len();
+    let mut fl = 0u8;
+    for &c in [b'+', b'-', b'$'].iter() { if p.iter().filter(|&&x| x == c).count() > 1 { fl = c; break; } }
+    let mut isd = vec![false; n];
+    let mut first = true; let mut frac = 0u32; let mut pt = false; let mut nd = 0usize;
+    for i in 0..n {
+        let c = p[i];
+        let d = if c == b'9' || c == b'Z' || c == b'*' { true } else if fl != 0 && c == fl { if first { first = false; false } else { true } } else { false };
+        if d { isd[i] = true; nd += 1; if pt { frac += 1; } }
+        if c == b'.' || c == b'V' { pt = true; }
+    }
+    let _ = frac;
+    let a = v.unsigned_abs();
+    let s = a.to_string().into_bytes();
+    let mut dg = vec![b'0'; nd];
+    let k = s.len().min(nd);
+    dg[nd - k..].copy_from_slice(&s[s.len() - k..]);
+    let star = p.contains(&b'*');
+    let zero = dg.iter().all(|&c| c == b'0');
+    if zero && !p.contains(&b'9') {
+        return p.iter().filter(|&&c| c != b'V').map(|&c| if star { if c == b'.' { b'.' } else { b'*' } } else { b' ' }).collect();
+    }
+    let sym = match fl { b'$' => b'$', b'+' => if neg { b'-' } else { b'+' }, b'-' => if neg { b'-' } else { b' ' }, _ => 0 };
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    let mut started = false; let mut k = 0; let mut lastb: Option<usize> = None; let mut infl = false;
+    let fill = if star { b'*' } else { b' ' };
+    let mut i = 0;
+    while i < n {
+        let c = p[i];
+        if c == b'V' { i += 1; continue; }
+        if isd[i] {
+            let d = dg[k]; k += 1;
+            if c == b'9' || started || d != b'0' {
+                if !started && sym != 0 { if let Some(j) = lastb { out[j] = sym; } }
+                started = true; out.push(d);
+            } else {
+                if infl { lastb = Some(out.len()); }
+                out.push(fill);
+            }
+        } else if fl != 0 && c == fl {
+            infl = true; lastb = Some(out.len()); out.push(b' ');
+        } else if c == b'.' {
+            if !started && sym != 0 { if let Some(j) = lastb { out[j] = sym; } }
+            started = true; out.push(b'.');
+        } else if c == b',' || c == b'B' || c == b'0' || c == b'/' {
+            if started { out.push(if c == b'B' { b' ' } else { c }); } else { if infl { lastb = Some(out.len()); } out.push(fill); }
+        } else if c == b'+' { out.push(if neg { b'-' } else { b'+' }); }
+        else if c == b'-' { out.push(if neg { b'-' } else { b' ' }); }
+        else if (c == b'C' && i + 1 < n && p[i + 1] == b'R') || (c == b'D' && i + 1 < n && p[i + 1] == b'B') {
+            if neg { out.push(c); out.push(p[i + 1]); } else { out.push(b' '); out.push(b' '); }
+            i += 1;
+        } else { out.push(c); }
+        i += 1;
+    }
+    out
+}
+fn wed(m: &mut M, a: usize, n: usize, v: i128, p: &[u8]) {
+    let e = edit(v, p);
+    let k = e.len().min(n);
+    m.mem[a..a + k].copy_from_slice(&e[..k]);
+    for x in &mut m.mem[a + k..a + n] { *x = b' '; }
+}
+fn rbe(m: &M, a: usize, n: usize, s: bool) -> i128 {
+    let mut v: u128 = 0;
+    for i in 0..n { v = (v << 8) | m.mem[a + i] as u128; }
+    if s && n < 16 && (v >> (8 * n - 1)) & 1 == 1 { (v as i128) - (1i128 << (8 * n)) } else { v as i128 }
+}
+fn wbe(m: &mut M, a: usize, n: usize, v: i128) {
+    let b = (v as u128).to_be_bytes();
+    m.mem[a..a + n].copy_from_slice(&b[16 - n..]);
+}
+fn dnums(v: i128, digits: usize, signed: bool, scale: usize) -> Vec<u8> {
+    let mut s = dnum(v, digits, signed);
+    let at = s.len() - scale;
+    s.insert(at, b'.');
+    s
+}
+fn rdne(m: &M, a: usize, n: usize) -> i128 {
+    let mut v: i128 = 0;
+    for i in 0..n - 1 { v = v * 10 + (m.mem[a + i] & 15) as i128; }
+    let c = m.mem[a + n - 1];
+    let (d, neg) = match c { b'{' => (0, false), b'}' => (0, true), b'A'..=b'I' => ((c - b'A' + 1) as i128, false), b'J'..=b'R' => ((c - b'J' + 1) as i128, true), _ => ((c & 15) as i128, (c & 0xF0) == 0x70) };
+    v = v * 10 + d;
+    if neg { -v } else { v }
+}
+fn wdne(m: &mut M, a: usize, digits: usize, v: i128) {
+    wdn(m, a, digits, false, v);
+    let d = (m.mem[a + digits - 1] - b'0') as usize;
+    m.mem[a + digits - 1] = if v < 0 && v.unsigned_abs() % (P10[digits.min(38)] as u128) != 0 { b"}JKLMNOPQR"[d] } else { b"{ABCDEFGHI"[d] };
+}
+fn find_sub(h: &[u8], n: &[u8]) -> Option<usize> {
+    if n.is_empty() || n.len() > h.len() { return None; }
+    (0..=h.len() - n.len()).find(|&i| &h[i..i + n.len()] == n)
+}
+fn inspect_conv(m: &mut M, d: usize, n: usize, f: &[u8], t: &[u8]) {
+    let mut map = [0u16; 256];
+    for (i, &b) in f.iter().enumerate() { if map[b as usize] == 0 { map[b as usize] = 1 + t[i] as u16; } }
+    for x in &mut m.mem[d..d + n] { let k = map[*x as usize]; if k != 0 { *x = (k - 1) as u8; } }
+}
+fn tally_lead(h: &[u8], v: &[u8]) -> i128 {
+    let mut i = 0; let mut c = 0i128;
+    while !v.is_empty() && i + v.len() <= h.len() && &h[i..i + v.len()] == v { i += v.len(); c += 1; }
+    c
+}
+fn tally_all(h: &[u8], v: &[u8]) -> i128 {
+    let mut i = 0; let mut c = 0i128;
+    while !v.is_empty() && i + v.len() <= h.len() { if &h[i..i + v.len()] == v { i += v.len(); c += 1; } else { i += 1; } }
+    c
+}
+fn cmpall(a: &[u8], p: &[u8]) -> std::cmp::Ordering {
+    for i in 0..a.len() { let y = p[i % p.len()]; if a[i] != y { return a[i].cmp(&y); } }
+    std::cmp::Ordering::Equal
+}
+fn bop(m: &mut M, op: u8, s: usize, d: usize, n: usize) {
+    for i in 0..n {
+        let x = m.mem[s + i];
+        let y = m.mem[d + i];
+        m.mem[d + i] = match op { 0 => x & y, 1 => x | y, _ => x ^ y };
+    }
+}
+// numeric -> text, as MOVE numeric TO alphanumeric does (digits, no sign)
+fn n2a(v: i128, digits: usize) -> Vec<u8> {
+    let mut x = v.unsigned_abs();
+    if digits < 39 { x %= P10[digits] as u128; }
+    let mut s = vec![b'0'; digits];
+    let mut i = digits;
+    while i > 0 { i -= 1; s[i] = b'0' + (x % 10) as u8; x /= 10; }
+    s
+}
+// text -> number (MOVE alphanumeric TO numeric): the digits, right-aligned
+fn a2n(s: &[u8]) -> i128 {
+    let mut v: i128 = 0;
+    for &c in s { if c.is_ascii_digit() { v = v.wrapping_mul(10).wrapping_add((c - b'0') as i128); } }
+    v
+}
+// DISPLAY of a numeric field
+fn dnum(v: i128, digits: usize, signed: bool) -> Vec<u8> {
+    let mut s = Vec::with_capacity(digits + 1);
+    if signed { s.push(if v < 0 { b'-' } else { b'+' }); }
+    s.extend_from_slice(&n2a(v, digits));
+    s
+}
+fn dnum_any(v: i128) -> Vec<u8> { v.to_string().into_bytes() }
+'''
+
+
 # --------------------------------------------------------------------------
 # Driver
 # --------------------------------------------------------------------------
@@ -5314,6 +7786,62 @@ def compile_json(doc, program_name=None):
     return CodeGen(p).compile(), p.program or program_name
 
 
+def compile_machine(paths, entry=None, include=(), stack_mb=1024):
+    """The machine backend: one or more source files, any number of
+    programs, linked into one Rust program that starts at `entry` (a
+    PROGRAM-ID or its AS name; default: the first program). Needs cobfront.
+    A first line `*> cobc: -fsign=EBCDIC -fnotrunc -fbinary-size=2-4-8`
+    gives one file's programs those cobc dialect settings."""
+    exe = find_cobfront()
+    if exe is None:
+        raise CobolError("the machine backend needs cobfront: install it on "
+                         f"PATH, set {COBFRONT_ENV}, or run "
+                         "tools/get-cobfront.sh")
+    doc = None
+    for path in paths:
+        d = cobfront_json(path, exe, include, ext=False)
+        errs = [x for x in d.get("diagnostics") or []
+                if x.get("severity", "error") == "error"]
+        if errs:
+            e = errs[0]
+            pos = e.get('pos') or {}
+            raise CobolError(f"{path}:{pos.get('line', '?')}: {e.get('message', e)}")
+        opts = machine_file_options(path)
+        for p in d.get("programs") or []:
+            p["_opts"] = opts
+        if doc is None:
+            doc = d
+        else:
+            doc["programs"] += d.get("programs") or []
+    if not doc or not doc.get("programs"):
+        raise CobolError("no programs found")
+    rust = machine_generate(doc, entry=entry, stack_mb=stack_mb)
+    first = doc["programs"][0]
+    return rust, entry or first.get("name")
+
+
+def machine_file_options(path):
+    """cobc -f flags named on a file's first line (`cobc:` or
+    `c2cob-cobc:`), as the machine backend's per-program options."""
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        first = f.readline()
+    opts = {}
+    m = re.search(r"(?:c2cob-)?cobc:(.*)", first)
+    if m:
+        for fl in m.group(1).split():
+            if fl.upper() == "-FSIGN=EBCDIC":
+                opts["sign"] = "EBCDIC"
+            elif fl == "-fnotrunc":
+                opts["notrunc"] = True
+            elif fl.startswith("-fbinary-size="):
+                opts["binsize"] = fl.split("=", 1)[1]
+    return opts
+
+
+def count_programs(doc):
+    return len(doc.get("programs") or [])
+
+
 def compile_path(path, parser="auto"):
     """Compile a source file. parser: "cobfront" (the shared front end; COPY
     and REPLACE are its job), "legacy" (the built-in parser and textual
@@ -5334,7 +7862,9 @@ def compile_path(path, parser="auto"):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Compile a subset of COBOL to Rust.")
-    ap.add_argument("source", help="COBOL source file (.cbl/.cob)")
+    ap.add_argument("source", nargs="+",
+                    help="COBOL source file (.cbl/.cob); the machine backend "
+                         "takes several and links their programs together")
     ap.add_argument("-o", "--output", help="output .rs file (default: <source>.rs)")
     ap.add_argument("--emit-rs", action="store_true",
                     help="emit the generated Rust and stop (default behaviour)")
@@ -5347,20 +7877,53 @@ def main(argv=None):
                     help="front end: cobfront (the shared COBOL parser), "
                          "legacy (the built-in one), or auto: cobfront if "
                          "it is installed (env: COBOL2RUST_PARSER)")
+    ap.add_argument("--backend", choices=("auto", "classic", "machine"),
+                    default=os.environ.get("COBOL2RUST_BACKEND", "auto"),
+                    help="classic: one program, typed Rust variables; "
+                         "machine: any number of programs in one byte-exact "
+                         "memory, CALL between them (needs cobfront); auto: "
+                         "machine when there is more than one source or "
+                         "program, classic otherwise (env: COBOL2RUST_BACKEND)")
+    ap.add_argument("--entry", help="machine backend: the program to start "
+                    "(PROGRAM-ID or AS name; default: the first one)")
+    ap.add_argument("-I", dest="include", action="append", default=[],
+                    help="also look for COPY members in this directory")
+    ap.add_argument("--stack-mb", type=int, default=1024,
+                    help="machine backend: stack for the COBOL call chain, "
+                         "in MiB (recursive programs go deep)")
     ap.add_argument("--version", action="version", version=f"cobol2rust {__version__}")
     args = ap.parse_args(argv)
 
     try:
-        rust, prog = compile_path(args.source, args.parser)
+        backend = args.backend
+        if backend == "auto":
+            backend = "classic"
+            if len(args.source) > 1 or args.entry:
+                backend = "machine"
+            elif args.parser != "legacy":
+                exe = find_cobfront()
+                if exe is not None and count_programs(
+                        cobfront_json(args.source[0], exe, args.include)) > 1:
+                    backend = "machine"
+        if backend == "machine":
+            rust, prog = compile_machine(args.source, args.entry,
+                                         args.include, args.stack_mb)
+        else:
+            if len(args.source) > 1:
+                raise CobolError("the classic backend compiles one source "
+                                 "file; use --backend machine for several")
+            rust, prog = compile_path(args.source[0], args.parser)
     except CobolError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
 
-    out = args.output or (os.path.splitext(args.source)[0] + ".rs")
+    src0 = args.source[0]
+    out = args.output or (os.path.splitext(src0)[0] + ".rs")
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
         f.write(rust)
-    print(f"compiled {args.source} -> {out}  (program {prog})")
+    print(f"compiled {' '.join(args.source)} -> {out}  (program {prog}, "
+          f"{backend} backend)")
     if args.run:
         exe = os.path.splitext(out)[0] + (".exe" if os.name == "nt" else "")
         rc = subprocess.run(args.rustc.split() + ["-O", out, "-o", exe])

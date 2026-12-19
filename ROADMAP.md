@@ -3,7 +3,7 @@
 > Goal: a self-contained COBOL→Rust compiler (single Python file, no deps)
 > that compiles a useful subset of COBOL 85/2002 to native Rust binaries.
 
-## Current status: M12 audit follow-up COMPLETE (PRs #2, #3 merged) -- v0.3.0 ✅; M13 REDEFINES in review
+## Current status: M12 audit follow-up COMPLETE (PRs #2, #3 merged) -- v0.3.0 ✅; M13 REDEFINES in review; M15 machine backend in review
 
 M13 (2026-12-13, issue #1): REDEFINES via byte storage, see the M13
 section below. Golden suite 39/39; audit probes D07/D08 MATCH.
@@ -468,6 +468,40 @@ fixed-point items and decimal literals now runs as an exact i128 scaled
 by a power of ten (`CodeGen._exact`), so 17- and 18-digit results keep
 their low digits. Storage, `conv()` and DISPLAY are unchanged. Division
 and `**` still use f64 (audit A11), which is steps 1-3 above.
+
+### M15 — Machine backend: multi-program COBOL (cobolc output)
+Why: run C programs through cobolc (C -> COBOL) and then cobol2rust.
+cobolc emits one RECURSIVE program per C function, LOCAL-STORAGE frames,
+EXTERNAL registers, BINARY/COMP-5 arithmetic, STRING/INSPECT and edited
+pictures in its printf runtime -- several programs in several files,
+which the classic one-program backend cannot model.
+- [x] `--backend machine` (auto when there are several sources, several
+      programs, or `--entry`): every data item lives in one byte array
+      with GnuCOBOL's physical layout; EXTERNAL records by name;
+      LOCAL-STORAGE frames and CALL temporaries on a stack in the same
+      array; each program is a Rust function and its paragraphs a PC
+      state machine (GO TO, PERFORM ranges, fall-through)
+- [x] CALL "literal" USING BY REFERENCE / CONTENT / VALUE, RETURNING
+      (caller's RETURN-CODE kept), ON EXCEPTION, GOBACK, EXIT PROGRAM
+      (no-op in the run unit's first program), RECURSIVE
+- [x] Numerics as GnuCOBOL 3.1.2 stores them: DISPLAY (overpunch
+      sign, optional EBCDIC), COMP-3, BINARY/COMP truncated to PIC digits
+      and big-endian, COMP-5 native and untruncated, BINARY-LONG/DOUBLE,
+      scaled (V) items, ROUNDED, ON SIZE ERROR; numeric-edited pictures
+- [x] Per-file cobc dialect flags from a first-line `cobc:` (or
+      cobolc's `c2cob-cobc:`) comment: `-fsign=EBCDIC`, `-fnotrunc`,
+      `-fbinary-size=`
+- [x] Reference modification and subscripts with division truncate each
+      step like GnuCOBOL; CBL_AND/OR/XOR/NOT
+- [x] Goldens: examples/machine/*.cbl, expected output taken from
+      `cobc -x` (not from this compiler); all 53 non-WASI tests of
+      cobolc's own suite pass through C -> cobolc -> cobol2rust -> rustc
+- Not yet in the machine backend (loud error): OPEN/READ/WRITE beyond
+  INPUT, ACCEPT, UNSTRING, INITIALIZE, SORT, SEARCH, INSPECT REPLACING,
+  SET ... TO FALSE, CALL of a data-name. Use the classic backend for
+  those (one program) -- it is still the default for a single program.
+- Known divergence: COMPUTE division is exact (rationals) where GnuCOBOL
+  truncates intermediate decimals (`1 / 3 * 3` is 1 here, 0 in cobc).
 
 ## Explicit non-goals (v1)
 - CICS/DB2/SQL embedded, REPORT WRITER, dynamic CALL,
