@@ -6,6 +6,7 @@ stdout against expected/<name>.txt. Usage:
     python run_tests.py            # test all
     python run_tests.py hello      # test one
     python run_tests.py --regen    # rewrite expected/*.txt from current output
+expected/<name>.rc, if present, holds the exit status the run must end with.
 
 examples/machine/*.cbl go through the machine backend (--backend machine),
 which needs cobfront; their goldens in expected/machine/ are GnuCOBOL's own
@@ -78,6 +79,14 @@ def run_one(name, regen=False):
         return "NEW", f"no expected file; run with --regen to create"
     with open(exp, newline="") as f:
         want = f.read()
+    # expected/<name>.rc, when present, holds the exit status the program
+    # must end with (RETURN-CODE); without it any status is accepted
+    rcf = os.path.join(EXP, name + ".rc")
+    if out == want and os.path.exists(rcf):
+        with open(rcf) as f:
+            want_rc = int(f.read().strip())
+        if r.returncode != want_rc:
+            return "DIFF", f"exit status {r.returncode}, want {want_rc}"
     if out == want:
         return "PASS", ""
     if r.returncode != 0:
