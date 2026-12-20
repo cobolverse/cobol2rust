@@ -489,6 +489,8 @@ which the classic one-program backend cannot model.
       sign, optional EBCDIC), COMP-3, BINARY/COMP truncated to PIC digits
       and big-endian, COMP-5 native and untruncated, BINARY-LONG/DOUBLE,
       scaled (V) items, ROUNDED, ON SIZE ERROR; numeric-edited pictures
+- [x] Level-78 and CONSTANT entries: no storage, each use is the literal
+      (golden examples/machine/consts.cbl)
 - [x] Per-file cobc dialect flags from a first-line `cobc:` (or
       cobolc's `c2cob-cobc:`) comment: `-fsign=EBCDIC`, `-fnotrunc`,
       `-fbinary-size=`
