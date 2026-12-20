@@ -484,6 +484,8 @@ which the classic one-program backend cannot model.
 - [x] CALL "literal" USING BY REFERENCE / CONTENT / VALUE, RETURNING
       (caller's RETURN-CODE kept), ON EXCEPTION, GOBACK, EXIT PROGRAM
       (no-op in the run unit's first program), RECURSIVE
+- [x] INITIALIZE (WITH FILLER, REPLACING; not yet TO VALUE / DEFAULT)
+      (golden examples/machine/initialize.cbl)
 - [x] Numerics as GnuCOBOL 3.1.2 stores them: DISPLAY (overpunch
       sign, optional EBCDIC), COMP-3, BINARY/COMP truncated to PIC digits
       and big-endian, COMP-5 native and untruncated, BINARY-LONG/DOUBLE,
@@ -497,7 +499,7 @@ which the classic one-program backend cannot model.
       `cobc -x` (not from this compiler); all 53 non-WASI tests of
       cobolc's own suite pass through C -> cobolc -> cobol2rust -> rustc
 - Not yet in the machine backend (loud error): OPEN/READ/WRITE beyond
-  INPUT, ACCEPT, UNSTRING, INITIALIZE, SORT, SEARCH, INSPECT REPLACING,
+  INPUT, ACCEPT, UNSTRING, INITIALIZE ... TO VALUE, SORT, SEARCH, INSPECT REPLACING,
   SET ... TO FALSE, CALL of a data-name. Use the classic backend for
   those (one program) -- it is still the default for a single program.
 - Known divergence: COMPUTE division is exact (rationals) where GnuCOBOL

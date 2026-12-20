@@ -7146,7 +7146,9 @@ class MGen:
         return t['ident'] if 'ident' in t and isinstance(t['ident'], dict) else t
 
     def move_to(self, src, dident):
-        d = self.ref(dident)
+        self.move_ref(src, self.ref(dident))
+
+    def move_ref(self, src, d):
         su = m_unwrap(src)
         st = su.get('type')
         if d.item.kind == 'edit' and not d.refmod and (self.is_num(su) or st == 'Figurative' and su['fig'] == 'Zero'):
@@ -7765,6 +7767,81 @@ class MGen:
                 mdie('DISPLAY of %s' % t)
         if not s.get('no_advancing'):
             self.emit('m.wrv(%s, b"\\n");' % err)
+
+    def s_Initialize(self, s):
+        """INITIALIZE: every elementary item under each target (FILLER only
+        WITH FILLER, not under a REDEFINES, not USAGE INDEX), in every
+        occurrence: numeric and numeric-edited to ZERO, the rest to SPACES,
+        or only the REPLACING categories to their values."""
+        if s.get('to_value') or s.get('to_default'):
+            mdie('INITIALIZE ... TO VALUE / DEFAULT is not supported yet')
+        reps = {}
+        for rp in s.get('replacing') or []:
+            reps[rp['category'].upper().replace('_', '-')] = rp['value']
+        filler = s.get('with_filler')
+        for t in s['targets']:
+            tu = m_unwrap(t)
+            ident = tu['ident'] if tu.get('type') == 'Ident' else tu
+            r = self.ref(ident)
+            if r.refmod:
+                mdie('INITIALIZE of a reference-modified item')
+            top = r.item
+            leaves = []
+
+            def walk(it, top=top):
+                if it is not top:
+                    if it.redefines:
+                        return
+                    if not filler and (it.name or 'FILLER').upper() == 'FILLER':
+                        return
+                if it.kind == 'grp':
+                    for c in it.children:
+                        walk(c)
+                elif it.kind != 'idx':
+                    leaves.append(it)
+            walk(top)
+            self.emit('{ let ib = %s;' % r.addr)
+            self.ind += 1
+            for e in leaves:
+                pic = e.e.get('picture') or {}
+                cat = pic.get('category') or ''
+                if e.numeric():
+                    cat, dflt = 'NUMERIC', 'Zero'
+                elif e.kind == 'edit' and cat == 'NumericEdited':
+                    cat, dflt = 'NUMERIC-EDITED', 'Zero'
+                elif e.kind == 'edit':
+                    cat, dflt = 'ALPHANUMERIC-EDITED', 'Space'
+                elif cat == 'Alphabetic':
+                    cat, dflt = 'ALPHABETIC', 'Space'
+                elif cat == 'National':
+                    cat, dflt = 'NATIONAL', 'Space'
+                else:
+                    cat, dflt = 'ALPHANUMERIC', 'Space'
+                if reps:
+                    if cat not in reps:
+                        continue
+                    src = reps[cat]
+                else:
+                    src = {'type': 'Figurative', 'fig': dflt}
+                # the OCCURS between the target and this item, outermost first
+                occ = []
+                a = e
+                while a is not None and a is not top:
+                    if a.occurs:
+                        occ.append((a.occurs, a.dims[-1]))
+                    a = a.parent
+                occ.reverse()
+                addr = 'ib + %d' % (e.off - top.off)
+                for k, (n, stride) in enumerate(occ):
+                    self.emit('for i%d in 0..%dusize {' % (k, n))
+                    self.ind += 1
+                    addr += ' + i%d * %d' % (k, stride)
+                self.move_ref(src, MRef(e, '(%s)' % addr, str(e.size), False))
+                for _ in occ:
+                    self.ind -= 1
+                    self.emit('}')
+            self.ind -= 1
+            self.emit('}')
 
     def s_Set(self, s):
         act = s['action']
