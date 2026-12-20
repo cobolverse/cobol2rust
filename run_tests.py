@@ -11,7 +11,9 @@ expected/<name>.rc, if present, holds the exit status the run must end with.
 examples/machine/*.cbl go through the machine backend (--backend machine),
 which needs cobfront; their goldens in expected/machine/ are GnuCOBOL's own
 output (cobc -x), not output this compiler once produced. They are skipped
-when no cobfront executable can be found.
+when no cobfront executable can be found. One whose first line says
+"backend: auto" is compiled without --backend: cobol2rust must choose the
+machine backend itself (nested programs, LINKAGE SECTION).
 """
 import os
 import subprocess
@@ -60,10 +62,16 @@ def run_one(name, regen=False):
     os.makedirs(os.path.dirname(rs), exist_ok=True)
     cmd = [sys.executable, os.path.join(ROOT, "cobol2rust.py"), cbl, "-o", rs]
     if machine:
-        cmd += ["--backend", "machine"]
+        with open(cbl) as f:
+            auto = "backend: auto" in f.readline()
+        # a first line naming "backend: auto" leaves the choice to
+        # cobol2rust, whatever COBOL2RUST_PARSER says: it must pick machine
+        cmd += ["--parser", "auto"] if auto else ["--backend", "machine"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         return "FAIL", f"compile: {r.stdout.strip()} {r.stderr.strip()}"
+    if machine and "machine backend" not in r.stdout:
+        return "FAIL", f"compile: not the machine backend: {r.stdout.strip()}"
     r = subprocess.run(rustc() + ["-O", rs, "-o", exe],
                        capture_output=True, text=True)
     if r.returncode != 0:

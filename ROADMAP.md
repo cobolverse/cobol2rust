@@ -476,7 +476,8 @@ EXTERNAL registers, BINARY/COMP-5 arithmetic, STRING/INSPECT and edited
 pictures in its printf runtime -- several programs in several files,
 which the classic one-program backend cannot model.
 - [x] `--backend machine` (auto when there are several sources, several
-      programs, or `--entry`): every data item lives in one byte array
+      programs -- nested ones too --, a LINKAGE SECTION or PROCEDURE
+      DIVISION USING, or `--entry`; golden examples/machine/nested.cbl): every data item lives in one byte array
       with GnuCOBOL's physical layout; EXTERNAL records by name;
       LOCAL-STORAGE frames and CALL temporaries on a stack in the same
       array; each program is a Rust function and its paragraphs a PC

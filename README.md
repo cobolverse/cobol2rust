@@ -33,7 +33,7 @@ $ python cobol2rust.py prog.cbl --run --rustc "rustup run stable rustc"   # cust
 | `--run` | after emitting, compile with rustc and run the program |
 | `--rustc CMD` | rustc command line for `--run` (default `$COBOL2RUST_RUSTC` or `rustc`; whitespace-split, so wrapper commands work) |
 | `--parser auto\|cobfront\|legacy` | front end (default `$COBOL2RUST_PARSER` or `auto`: cobfront when it is installed, else the built-in parser) |
-| `--backend auto\|classic\|machine` | code generator (default `$COBOL2RUST_BACKEND` or `auto`: machine when there are several source files, several programs, or `--entry`; classic otherwise) |
+| `--backend auto\|classic\|machine` | code generator (default `$COBOL2RUST_BACKEND` or `auto`: machine when there are several source files, several programs (nested ones too), a LINKAGE SECTION or PROCEDURE DIVISION USING, or `--entry`; classic otherwise) |
 | `--entry NAME` | machine backend: the program (or `AS` name) the run starts in |
 | `-I DIR` | another directory to search for COPY members (repeatable) |
 | `--static-call` | machine backend: a `CALL "name"` that names no COBOL program in the run unit calls the C function `name`, as `cobc -fstatic-call` does (also `*> cobc: -fstatic-call` on a file's first line) |
@@ -58,7 +58,10 @@ $ rustc -O hello.rs && ./hello
 ```
 
 ROADMAP.md (M15) lists what it does not do yet; for one program that uses
-files, SORT or UNSTRING, the classic backend is still the default.
+files, SORT or UNSTRING, the classic backend is still the default. A source
+with nested programs, or a subprogram that takes parameters (LINKAGE SECTION,
+PROCEDURE DIVISION USING), gets the machine backend without `--backend`: the
+classic backend builds one main program only.
 
 ### Front end: cobfront
 
