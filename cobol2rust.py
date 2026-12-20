@@ -8591,7 +8591,26 @@ def machine_file_options(path):
 
 
 def count_programs(doc):
-    return len(doc.get("programs") or [])
+    """Programs in a cobfront AST, nested ones included."""
+    def n(progs):
+        return sum(1 + n(p.get("nested") or []) for p in progs)
+    return n(doc.get("programs") or [])
+
+
+def machine_reason(doc):
+    """Why a source needs the machine backend (what the classic backend
+    cannot build: several or nested programs, or a subprogram that takes
+    parameters through a LINKAGE SECTION / PROCEDURE DIVISION USING), or
+    None when the classic backend can compile it."""
+    progs = doc.get("programs") or []
+    if count_programs(doc) > 1:
+        return "several programs"
+    for p in progs:
+        if (p.get("data") or {}).get("linkage"):
+            return "LINKAGE SECTION"
+        if (p.get("procedure") or {}).get("using"):
+            return "PROCEDURE DIVISION USING"
+    return None
 
 
 def compile_path(path, parser="auto", include=(), trace=None):
@@ -8643,7 +8662,8 @@ def main(argv=None):
                          "machine: any number of programs in one byte-exact "
                          "memory, CALL between them (needs cobfront); auto: "
                          "machine when there is more than one source or "
-                         "program, classic otherwise (env: COBOL2RUST_BACKEND)")
+                         "program (nested ones too) or a LINKAGE SECTION, "
+                         "classic otherwise (env: COBOL2RUST_BACKEND)")
     ap.add_argument("--entry", help="machine backend: the program to start "
                     "(PROGRAM-ID or AS name; default: the first one)")
     ap.add_argument("-I", dest="include", action="append", default=[],
@@ -8667,8 +8687,8 @@ def main(argv=None):
                 backend = "machine"
             elif args.parser != "legacy":
                 exe = find_cobfront()
-                if exe is not None and count_programs(
-                        cobfront_json(args.source[0], exe, args.include)) > 1:
+                if exe is not None and machine_reason(
+                        cobfront_json(args.source[0], exe, args.include)):
                     backend = "machine"
         syms = {} if args.trace else None
         if backend == "machine":
