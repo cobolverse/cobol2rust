@@ -6488,6 +6488,19 @@ class Machine:
         global M_OPTS
         M_OPTS = pr.p.get('_opts') or {}
         d = pr.p['data']
+        # level-78 / CONSTANT entries take no storage: their uses in the
+        # PROCEDURE DIVISION become the literal
+        consts = {}
+        for sec in ('working_storage', 'local_storage', 'linkage'):
+            keep = []
+            for e in d.get(sec) or []:
+                if e.get('constant') is not None:
+                    consts[(e.get('name') or '').upper()] = e['constant']
+                else:
+                    keep.append(e)
+            d[sec] = keep
+        if consts:
+            pr.p['procedure'] = m_subst_consts(pr.p['procedure'], consts)
         out = []
         # WORKING-STORAGE
         ws = m_build_items(d.get('working_storage') or [], None, None, out)
@@ -6645,6 +6658,22 @@ class MRef:
 
     def numeric(self):
         return self.item.numeric() and not self.refmod
+
+
+def m_subst_consts(x, consts):
+    """A copy of an AST with every plain reference to a constant (level 78,
+    CONSTANT) replaced by the constant's value."""
+    if isinstance(x, list):
+        return [m_subst_consts(v, consts) for v in x]
+    if not isinstance(x, dict):
+        return x
+    if x.get('type') == 'Ident':
+        idn = x.get('ident') or {}
+        nm = (idn.get('name') or '').upper()
+        if (nm in consts and not idn.get('subscripts') and not idn.get('refmod')
+                and not idn.get('qualifiers')):
+            return m_subst_consts(consts[nm], consts)
+    return {k: m_subst_consts(v, consts) for k, v in x.items()}
 
 
 def m_unwrap(e):
