@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build cobfront (https://github.com/iladin/cobfront), the shared COBOL front
+# Build cobfront (https://github.com/cobolverse/cobfront), the shared COBOL front
 # end, at the commit pinned in tools/cobfront/Cargo.toml, into build/cobfront.
 # cargo fetches the source; cobol2rust.py then finds
 # build/cobfront/target/release/cobfront by itself.

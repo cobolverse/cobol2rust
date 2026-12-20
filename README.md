@@ -4,7 +4,7 @@ A self-contained **COBOL → Rust compiler** in a single Python file (3.10+,
 zero third-party dependencies). Compiles a useful subset of COBOL 85 to a
 Rust program, which you then compile to a native binary with `rustc`.
 
-**Website and in-browser playground: <https://iladin.github.io/cobol2rust/>**
+**Website and in-browser playground: <https://cobolverse.github.io/cobol2rust/>**
 (paste COBOL, get Rust; the compiler runs in your browser on Pyodide).
 
 ```console
@@ -48,7 +48,7 @@ array laid out the way GnuCOBOL lays it out (DISPLAY, COMP-3, big-endian
 BINARY, native COMP-5, EXTERNAL records, LOCAL-STORAGE frames on a stack),
 so programs that pass records BY REFERENCE and REDEFINE them freely behave
 as they do under `cobc`. It needs cobfront. It exists to run what
-[cobolc](https://github.com/iladin/cobolc) emits for C programs:
+[cobolc](https://github.com/cobolverse/cobolc) emits for C programs:
 
 ```console
 $ c2cob -S hello.c -o hello.cob
@@ -62,7 +62,7 @@ files, SORT or UNSTRING, the classic backend is still the default.
 
 ### Front end: cobfront
 
-cobol2rust reads COBOL with [cobfront](https://github.com/iladin/cobfront),
+cobol2rust reads COBOL with [cobfront](https://github.com/cobolverse/cobfront),
 the COBOL parser it shares with ferrobol and crustsmith (source formats,
 `COPY ... REPLACING`, `REPLACE`, the whole grammar), checked token for token
 against `cobc -E`. cobol2rust.py runs `cobfront parse --ext cobol2rust` and

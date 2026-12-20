@@ -43,7 +43,7 @@ CI: `.github/workflows/ci.yml` runs `run_tests.py` on ubuntu + windows.
 
 ## Front ends: cobfront and the built-in parser
 
-COBOL is read by [cobfront](https://github.com/iladin/cobfront), the parser
+COBOL is read by [cobfront](https://github.com/cobolverse/cobfront), the parser
 shared with ferrobol and crustsmith. `compile_path` runs `cobfront parse
 --compact --ext cobol2rust` and `CobfrontParser` turns its JSON AST into
 the same `items` / `conds` / `files` / `paragraphs` that `Parser` builds,

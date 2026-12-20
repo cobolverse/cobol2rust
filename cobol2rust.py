@@ -2133,7 +2133,7 @@ class Parser:
 # cobfront front end
 # --------------------------------------------------------------------------
 #
-# cobfront (https://github.com/iladin/cobfront) is the COBOL parser shared
+# cobfront (https://github.com/cobolverse/cobfront) is the COBOL parser shared
 # with ferrobol and crustsmith: source formats, COPY/REPLACE and a parser,
 # in Rust. `cobfront parse --compact --ext cobol2rust FILE` prints the AST as
 # JSON, with cobol2rust's own syntax switched on (`--`/`!=`, WHEN a ALSO b,
