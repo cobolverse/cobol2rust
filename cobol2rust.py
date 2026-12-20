@@ -6259,6 +6259,12 @@ def m_classify(it, inherited_usage):
             it.pic = m_pic_expand(pic.get('expanded') or pic['text']).upper()
             it.digits = m_edit_int_digits(it.pic)
             it.scale = m_edit_frac_digits(it.pic)
+    elif ut == 'Pointer':
+        # 8 bytes of native pointer, as cobc lays it out. So far it only
+        # takes a C function's result (CALL ... RETURNING, --static-call)
+        # and is read through a REDEFINES; other uses are refused.
+        it.kind = 'ptr'
+        it.size = 8
     else:
         mdie('USAGE %s is not supported yet (%s)' % (ut, it.name))
     return usage
@@ -6391,6 +6397,8 @@ def m_value_bytes(it, val):
 def m_default_bytes(it):
     if it.kind in ('x', 'edit'):
         return b' ' * it.size
+    if it.kind == 'ptr':
+        return bytes(it.size)          # NULL
     return m_enc_num(it, 0)
 
 
@@ -6444,6 +6452,8 @@ class Machine:
         self.inits = []            # (base, bytes) for static init
         self.files = []            # global file slots
         self.entry = entry
+        self.static_call = False   # --static-call: CALL of a C function
+        self.cfuncs = {}           # extern name -> {(arity, ret)}
         progs = []
 
         def collect(plist):
@@ -7824,7 +7834,9 @@ class MGen:
             if h.get('kind') in ('Exception', 'Overflow') and not h.get('not'):
                 exc = m_block(h['body'])
         if tgt is None:
-            if exc is not None:
+            if self.m.static_call or (self.pr.p.get('_opts') or {}).get('static_call'):
+                self.c_call(name, using, s)
+            elif exc is not None:
                 self.stmts(exc)
             else:
                 self.emit('nomod(m, %s);' % m_rbytes(name.encode()))
@@ -7869,6 +7881,66 @@ class MGen:
             rr = self.ref(self.target_ident(s['returning']))
             self.emit('{ let v = %s; %s }' % (self.rawval(rr, self.rd(rc), 'i', False), self.wr(rr, 'v')))
             self.emit('{ let d = %s; m.mem[d..d + %s].copy_from_slice(&rcsave); }' % (rc.addr, rc.len))
+        self.ind -= 1
+        self.emit('}')
+
+    def c_call(self, name, using, s):
+        """--static-call: CALL "name" of a program not in the run unit is a
+        call of the C function `name`, as with cobc -fstatic-call. BY
+        REFERENCE passes the item's address, BY CONTENT the address of a
+        copy, BY VALUE the number itself; RETURNING (or RETURN-CODE)
+        takes the function's int, or its pointer when the target is a
+        POINTER (8 bytes)."""
+        self.emit('{')
+        self.ind += 1
+        mark = False
+        args = []
+        for k, u in enumerate(using):
+            mode = u.get('mode') or 'Reference'
+            v = m_unwrap(u['value'])
+            if mode == 'Value':
+                if v.get('type') == 'Ident':
+                    r = self.ref(v['ident'])
+                    if r.refmod or not r.item.numeric():
+                        mdie('CALL %s: BY VALUE of the non-numeric %s' % (name, r.item.name))
+                    args.append('(%s) as i64' % self.rd(r))
+                else:
+                    args.append('(%s) as i64' % self.ival(v))
+                continue
+            if v.get('type') == 'Ident':
+                r = self.ref(v['ident'])
+                if mode == 'Reference':
+                    self.emit('let o%d = %s;' % (k, r.addr))
+                else:
+                    if not mark:
+                        self.emit('let mark = m.mem.len();')
+                        mark = True
+                    self.emit('let o%d = { let v = m.mem[%s..%s + %s].to_vec(); m.push(&v) };' % (k, r.addr, r.addr, r.len))
+            else:
+                ka, xa = self.alnum(v)
+                if ka in ('fig', 'all'):
+                    mdie('CALL %s: figurative argument' % name)
+                if not mark:
+                    self.emit('let mark = m.mem.len();')
+                    mark = True
+                self.emit('let o%d = { let v = (%s).to_vec(); m.push(&v) };' % (k, self.bytes_code(ka, xa)))
+            args.append('m.mem.as_mut_ptr().wrapping_add(o%d) as i64' % k)
+        tgt = None
+        if s.get('returning'):
+            tgt = self.ref(self.target_ident(s['returning']))
+        else:
+            tgt = self.ref({'name': 'RETURN-CODE', 'qualifiers': [], 'subscripts': [], 'refmod': None})
+        ret = 'p' if tgt.item.kind == 'ptr' or (s.get('returning') and tgt.item.size == 8) else 'i'
+        self.m.cfuncs.setdefault(name, set()).add((len(args), ret))
+        self.emit('let r = unsafe { %s(%s) } as i128;' % (m_cfn(name, len(args), ret), ', '.join(args)))
+        if mark:
+            self.emit('m.mem.truncate(mark);')
+        if tgt.item.numeric():
+            self.emit('{ let v = %s; %s }' % (self.rawval(tgt, 'r', 'i', False), self.wr(tgt, 'v')))
+        elif tgt.item.size == 8:
+            self.emit('{ let d = %s; m.mem[d..d + 8].copy_from_slice(&(r as i64).to_le_bytes()); }' % tgt.addr)
+        else:
+            mdie('CALL %s: RETURNING %s' % (name, tgt.item.name))
         self.ind -= 1
         self.emit('}')
 
@@ -8071,8 +8143,9 @@ def m_init_code(inits):
     return out
 
 
-def machine_generate(doc, entry=None, stack_mb=2048):
+def machine_generate(doc, entry=None, stack_mb=2048, static_call=False):
     mach = Machine(doc, entry)
+    mach.static_call = static_call
     progs = mach.reachable()
     mach.lay_all(progs)
     parts = [MACHINE_RUNTIME.replace('@RC@', str(mach.rc_addr))]
@@ -8084,8 +8157,38 @@ def machine_generate(doc, entry=None, stack_mb=2048):
     for pr in progs:
         g = MGen(mach, pr)
         parts += g.program()
+    parts += m_extern_block(mach.cfuncs)
     parts.append(MACHINE_MAIN.replace('@ENTRY@', mach.entry_prog.fn).replace('@STACK@', str(stack_mb)))
     return '\n'.join(parts) + '\n'
+
+
+def m_cfn(name, arity, ret):
+    """The Rust name of one C function at one arity and return kind."""
+    safe = ''.join(ch if ch.isalnum() else '_' for ch in name)
+    return 'cfn_%s_%d%s' % (safe, arity, ret)
+
+
+def m_extern_block(cfuncs):
+    """--static-call: one extern declaration per C function, arity and
+    return kind. Every argument is a 64-bit integer (a value, or an address
+    in COBOL memory), as cobc -fstatic-call passes them on x86-64 and
+    aarch64; the result is C's int, or a pointer for RETURNING POINTER."""
+    if not cfuncs:
+        return []
+    out = ['extern "C" {']
+    for name in sorted(cfuncs):
+        for arity, ret in sorted(cfuncs[name]):
+            params = ', '.join('a%d: i64' % k for k in range(arity))
+            out.append('    #[link_name = %s] fn %s(%s) -> %s;' % (
+                json_str(name), m_cfn(name, arity, ret), params,
+                'i64' if ret == 'p' else 'i32'))
+    out.append('}')
+    return out
+
+
+def json_str(x):
+    import json
+    return json.dumps(x)
 
 
 MACHINE_MAIN = r'''
@@ -8538,12 +8641,13 @@ def compile_json(doc, program_name=None, trace=None):
     return _codegen(p, trace), p.program or program_name
 
 
-def compile_machine(paths, entry=None, include=(), stack_mb=1024):
+def compile_machine(paths, entry=None, include=(), stack_mb=1024,
+                    static_call=False):
     """The machine backend: one or more source files, any number of
     programs, linked into one Rust program that starts at `entry` (a
     PROGRAM-ID or its AS name; default: the first program). Needs cobfront.
-    A first line `*> cobc: -fsign=EBCDIC -fnotrunc -fbinary-size=2-4-8`
-    gives one file's programs those cobc dialect settings."""
+    A first line `*> cobc: -fsign=EBCDIC -fnotrunc -fbinary-size=2-4-8
+    -fstatic-call` gives one file's programs those cobc settings."""
     exe = find_cobfront()
     if exe is None:
         raise CobolError("the machine backend needs cobfront: install it on "
@@ -8567,7 +8671,8 @@ def compile_machine(paths, entry=None, include=(), stack_mb=1024):
             doc["programs"] += d.get("programs") or []
     if not doc or not doc.get("programs"):
         raise CobolError("no programs found")
-    rust = machine_generate(doc, entry=entry, stack_mb=stack_mb)
+    rust = machine_generate(doc, entry=entry, stack_mb=stack_mb,
+                            static_call=static_call)
     first = doc["programs"][0]
     return rust, entry or first.get("name")
 
@@ -8587,6 +8692,8 @@ def machine_file_options(path):
                 opts["notrunc"] = True
             elif fl.startswith("-fbinary-size="):
                 opts["binsize"] = fl.split("=", 1)[1]
+            elif fl == "-fstatic-call":
+                opts["static_call"] = True
     return opts
 
 
@@ -8651,6 +8758,11 @@ def main(argv=None):
     ap.add_argument("--stack-mb", type=int, default=1024,
                     help="machine backend: stack for the COBOL call chain, "
                          "in MiB (recursive programs go deep)")
+    ap.add_argument("--static-call", action="store_true",
+                    help="machine backend: a CALL of a literal name that is "
+                         "no COBOL program in the run unit calls the C "
+                         "function of that name (cobc -fstatic-call), "
+                         "linked from libc or a library given to rustc")
     ap.add_argument("--trace", action="store_true",
                     help="classic backend: build a program that records its "
                          "run for cobrewind, the time-travel debugger, when "
@@ -8663,7 +8775,7 @@ def main(argv=None):
         backend = args.backend
         if backend == "auto":
             backend = "classic"
-            if len(args.source) > 1 or args.entry:
+            if len(args.source) > 1 or args.entry or args.static_call:
                 backend = "machine"
             elif args.parser != "legacy":
                 exe = find_cobfront()
@@ -8677,7 +8789,8 @@ def main(argv=None):
                                  "only so far (one program, --backend "
                                  "classic)")
             rust, prog = compile_machine(args.source, args.entry,
-                                         args.include, args.stack_mb)
+                                         args.include, args.stack_mb,
+                                         args.static_call)
         else:
             if len(args.source) > 1:
                 raise CobolError("the classic backend compiles one source "

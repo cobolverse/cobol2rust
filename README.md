@@ -36,6 +36,7 @@ $ python cobol2rust.py prog.cbl --run --rustc "rustup run stable rustc"   # cust
 | `--backend auto\|classic\|machine` | code generator (default `$COBOL2RUST_BACKEND` or `auto`: machine when there are several source files, several programs, or `--entry`; classic otherwise) |
 | `--entry NAME` | machine backend: the program (or `AS` name) the run starts in |
 | `-I DIR` | another directory to search for COPY members (repeatable) |
+| `--static-call` | machine backend: a `CALL "name"` that names no COBOL program in the run unit calls the C function `name`, as `cobc -fstatic-call` does (also `*> cobc: -fstatic-call` on a file's first line) |
 | `--trace` | classic backend: the program records its run for [cobrewind](https://github.com/iladin/cobrewind), the time-travel debugger, when `COBREWIND_TRACE` names a file; also writes `<output>.rewind.json` |
 | `--version` | print version |
 
@@ -128,7 +129,7 @@ $ head -3 build/payroll.trace
 
 - CICS/DB2/SQL embedded, REPORT WRITER, `MERGE` and file-based
   `SORT ... USING/GIVING` (in-memory `SORT` of flat tables is supported)
-- dynamic `CALL`, interprogram communication, `CALL "C"` passthrough
+- dynamic `CALL`; `CALL` of a C function only in the machine backend with `--static-call`
 - ANSI-74 vs ANSI-85 dialect switching, threads, free-format source
 - stored edit pictures on `MOVE` (editing is DISPLAY-time only)
 
