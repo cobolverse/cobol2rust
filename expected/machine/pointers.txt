@@ -1,0 +1,10 @@
+saved is null
+1: 0010 start 
+2: 0011 START 
+3: no callback
+saved: 0012 START 
+same callback
+different callback
+same address
+different address
+data pointer is null
