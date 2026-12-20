@@ -493,6 +493,8 @@ which the classic one-program backend cannot model.
       `-fbinary-size=`
 - [x] Reference modification and subscripts with division truncate each
       step like GnuCOBOL; CBL_AND/OR/XOR/NOT
+- [x] FUNCTION TRIM (LEADING / TRAILING) and STORED-CHAR-LENGTH
+      (golden examples/machine/trim.cbl)
 - [x] Goldens: examples/machine/*.cbl, expected output taken from
       `cobc -x` (not from this compiler); all 53 non-WASI tests of
       cobolc's own suite pass through C -> cobolc -> cobol2rust -> rustc

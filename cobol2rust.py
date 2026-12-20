@@ -6631,7 +6631,7 @@ def m_calls_in(o):
 
 M_NUM_FUNCS = {'MOD', 'REM', 'INTEGER', 'INTEGER-PART', 'ORD', 'MIN', 'MAX',
              'ABS', 'SIGN', 'LENGTH', 'BYTE-LENGTH', 'ORD-MIN', 'ORD-MAX',
-             'RANDOM', 'FACTORIAL', 'SUM'}
+             'RANDOM', 'FACTORIAL', 'SUM', 'STORED-CHAR-LENGTH'}
 M_ALNUM_FUNCS = {'CHAR', 'CONCATENATE', 'REVERSE', 'UPPER-CASE', 'LOWER-CASE',
                'TRIM'}
 
@@ -6897,6 +6897,11 @@ class MGen:
                 return '%di128' % len(x), 'i'
             if k == 'vec':
                 return '(%s.len() as i128)' % x, 'i'
+        if name == 'STORED-CHAR-LENGTH':
+            # GnuCOBOL: the length without trailing spaces
+            k, x = self.alnum(args[0])
+            return ('((%s).iter().rposition(|&c| c != b\' \').map_or(0, |i| i + 1) as i128)'
+                    % self.bytes_code(k, x)), 'i'
         mdie('FUNCTION %s is not supported yet' % name)
 
     def first_byte(self, k, x):
@@ -7043,6 +7048,17 @@ class MGen:
         elif name in ('UPPER-CASE', 'LOWER-CASE'):
             k, x = self.alnum(args[0])
             code = '(%s).to_ascii_%s()' % (self.bytes_code(k, x), 'uppercase' if name == 'UPPER-CASE' else 'lowercase')
+        elif name == 'TRIM':
+            # spaces off both ends, or only LEADING / TRAILING ones; all
+            # spaces trim to nothing (GnuCOBOL 3.2)
+            k, x = self.alnum(args[0])
+            mod = (call.get('modifier') or '').upper()
+            lo = ('0' if mod == 'TRAILING' else
+                  "b.iter().position(|&c| c != b' ').unwrap_or(b.len())")
+            hi = ('b.len()' if mod == 'LEADING' else
+                  "b.iter().rposition(|&c| c != b' ').map_or(s, |i| (i + 1).max(s))")
+            code = ('{ let b: Vec<u8> = (%s).to_vec(); let s = %s; let e = %s; b[s..e].to_vec() }'
+                    % (self.bytes_code(k, x), lo, hi))
         else:
             mdie('FUNCTION %s is not supported yet' % name)
         rm = call.get('refmod')
