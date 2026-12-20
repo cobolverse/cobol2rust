@@ -1,0 +1,7 @@
+abs(-42) = +0000000042
+atoi = +0000002324
+atoi BY CONTENT = +0000000418
+after memcpy: coffee------
+after memset: ***fee------
+'p' is this far past 'c': +00000000000000000007
+RETURN-CODE = +000000007
