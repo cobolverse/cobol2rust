@@ -87,7 +87,7 @@ STMT_KEYWORDS = {
 TOKRE = re.compile(r"""
     (?P<str>\"[^\"]*\")
   | (?P<hex>[Xx]\"[0-9A-Fa-f]*\")
-  | (?P<num>\d+(?:\.\d+)?)
+  | (?P<num>\d+(?:\.\d+)?|\.\d+)
   | (?P<word>[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9][A-Za-z0-9]*)*)
   | (?P<op>>=|<=|<>|!=|[=<>+\-*/(),;.$:])
   | (?P<ws>\s+)
@@ -212,7 +212,7 @@ def lex(src):
 
 EDIT_INSERT = "$,*+-B"  # pure insertion / floating / sign / blank pic chars
 
-_PAREN_RE = re.compile(r"([9Z$*0])\((\d+)\)")
+_PAREN_RE = re.compile(r"([9Z$*0+\-])\((\d+)\)")
 
 
 def expand_pic_parens(pic):
@@ -229,7 +229,10 @@ def parse_pic(pic):
     underlying unedited picture: '.' acts as implied 'V', '0' as '9', and
     the insertion characters are ignored.
     """
-    raw = pic.upper().replace(" ", "")
+    # Repetition parens are expanded first (9(3), A(5), and the sign runs
+    # -(5)/+(3) of cobol2rust#34 all become literal characters here, so
+    # every later pass sees one plain picture string).
+    raw = expand_pic_parens(pic.upper().replace(" ", ""))
     signed = raw.startswith("S")
     p = raw[1:] if signed else raw
     has_edit = any(c in p for c in EDIT_INSERT) or "." in p or "Z" in p
@@ -243,15 +246,41 @@ def parse_pic(pic):
         # capacity, so they map to '9' here; __edit_fmt gets the raw picture.
         signed = signed or "-" in p or "+" in p
         under = []
-        for c in p:
-            if c in ",B+-":
+        i, nch = 0, len(p)
+        while i < nch:
+            c = p[i]
+            if c in "+-":
+                # A run of 2+ '+'/'-' is a floating insertion field
+                # (cobol2rust#34): L sign positions plus k digit slots
+                # hold L + k - 1 integer digits (GnuCOBOL drops the
+                # overflow) and __edit_fmt right-aligns sign and digits
+                # across the L + k positions together.  A single sign
+                # stays a fixed position (PIC +ZZ9.99 holds -42.50 as
+                # "- 42.50") and is skipped as before.
+                j = i
+                while j < nch and p[j] == c:
+                    j += 1
+                k = j
+                while k < nch and p[k] in "$*0Z9":
+                    k += 1
+                if j - i >= 2 and k > j:
+                    under.append("9" * (k - i - 1))
+                    i = k
+                    continue
+                i = j
+                continue
+            if c in ",B":
+                i += 1
                 continue
             if c in "$*" or c == "0":
                 under.append("9")
+                i += 1
             elif c == ".":
                 under.append("V")
+                i += 1
             else:
                 under.append(c)
+                i += 1
         under = "".join(under)
     else:
         under = p
@@ -268,7 +297,7 @@ def _parse_pic_under(p, signed, pic):
         out, i = [], 0
         while i < len(seg):
             c = seg[i]
-            if c not in "9VXZ":
+            if c not in "9VXZA":
                 raise CobolError(f"unsupported PIC character {c!r} in {pic!r}")
             if i + 1 < len(seg) and seg[i + 1] == "(":
                 j = seg.find(")", i)
@@ -288,9 +317,13 @@ def _parse_pic_under(p, signed, pic):
         int_part, dec_part = expand(p), ""
 
     if not int_part:
-        int_part = "9"
+        # PIC V999 / .99: the V is the implied point with NO integer
+        # digits (GnuCOBOL displays ".085", cobol2rust#31); a picture
+        # that is not a bare V keeps the one-digit guard.
+        int_part = "" if "V" in p else "9"
 
-    is_str = "X" in (int_part + dec_part) or "X" in p
+    is_str = ("X" in (int_part + dec_part) or "X" in p
+              or "A" in (int_part + dec_part) or "A" in p)
     if is_str:
         return {"kind": "str", "len": len(int_part) + len(dec_part),
                 "signed": signed, "indig": 0, "dec": 0}
@@ -332,6 +365,7 @@ class Parser:
         self.items = []          # data items
         self.paragraphs = []     # {'name', 'body'}
         self.files = {}          # FD registry: NAME -> {name, path, rec}
+        self.selects = {}        # ENVIRONMENT: FD name -> ASSIGN TO literal
         self._pending_fd = None  # FD awaiting its record entry
         self.program = None
         self._filler_seq = 0     # unique internal names for FILLER items
@@ -417,6 +451,9 @@ class Parser:
                 break
             if t[0] == "word" and t[1].upper() in ("DATA", "PROCEDURE"):
                 break
+            if t[0] == "word" and t[1].upper() == "ENVIRONMENT":
+                self.parse_environment()
+                continue
             if self.at_dot():
                 self.next()          # entry terminator; keep scanning
                 continue
@@ -438,6 +475,46 @@ class Parser:
         if not self.paragraphs:
             self.paragraphs.append({"name": None, "body": [], "sec": None})
         return self
+
+    # -- ENVIRONMENT DIVISION ------------------------------------------------
+
+    def parse_environment(self):
+        """ENVIRONMENT DIVISION (cobol2rust#33): FILE-CONTROL's
+        SELECT ... ASSIGN TO "literal" entries.  GnuCOBOL gives a quoted
+        ASSIGN literal precedence over both the FD's VALUE OF FILE-ID and
+        the <name>.dat default, so the literals are collected here and
+        applied when the FD is registered.  Clauses the classic backend
+        does not model (ORGANIZATION, RESERVE, ...) are skipped."""
+        self.next()                    # ENVIRONMENT
+        self.expect_word("DIVISION")
+        self.expect_dot()
+        while True:
+            t = self.peek()
+            if t[0] == "eof":
+                break
+            if t[0] == "word" and t[1].upper() in ("DATA", "PROCEDURE"):
+                break
+            if t[0] == "word" and t[1].upper() == "SELECT":
+                self.next()
+                fname = self.ident()
+                assign = None
+                while not self.at_dot() and self.peek()[0] != "eof":
+                    if self.at_word("ASSIGN"):
+                        self.next()
+                        self.expect_word("TO")
+                        t = self.next()
+                        if t[0] == "str":
+                            assign = t[1]   # lex() already stripped quotes
+                        # an unquoted ASSIGN TO names a runtime item; the
+                        # classic backend has no such machinery -> default
+                    else:
+                        self.next()
+                if self.at_dot():
+                    self.next()
+                if assign is not None:
+                    self.selects[fname] = assign
+                continue
+            self.next()              # section headers and other entries
 
     # -- DATA DIVISION ------------------------------------------------------
     def parse_data_division(self):
@@ -731,8 +808,13 @@ class Parser:
                     self.expect_word("FILE-ID")
                     self.eat_word("IS")
                     fd["path"] = self.next()[1]
-                else:
-                    fd["path"] = fd["name"].lower() + ".dat"
+            # SELECT ... ASSIGN TO "literal" wins over VALUE OF FILE-ID
+            # (GnuCOBOL gives ASSIGN the precedence, cobol2rust#33) and
+            # over the <name>.dat default.
+            fd["path"] = self.selects.get(
+                fd["name"],
+                fd["path"] if fd["path"] is not None
+                else fd["name"].lower() + ".dat")
             self.files[fd["name"]] = fd
             self._pending_fd = None
             self._last_fd = fd["name"]
@@ -830,7 +912,7 @@ class Parser:
         return {"k": "cond", "clauses": clauses, "ops": ops}
 
     def read_pic(self):
-        PICW = re.compile(r"[0-9SVXZPB]+")
+        PICW = re.compile(r"[0-9SVXZPBA]+")
         pl = None                      # line the picture started on
         chars = ""
         while True:
@@ -845,7 +927,7 @@ class Parser:
                 w = t[1].upper()
                 if w in STMT_KEYWORDS or w.startswith("VALUE"):
                     break
-                if PICW.fullmatch(w) and w[0] in "0123456789SVXZPB":
+                if PICW.fullmatch(w) and w[0] in "0123456789SVXZPBA":
                     chars += w
                     self.next()
                     continue
@@ -2114,6 +2196,14 @@ class Parser:
                     pat = self.parse_item()
                 clauses.append({"op": "tally", "var": var, "scope": scope,
                                 "pat": pat})
+                # A TALLYING phrase may list several scope+operand pairs
+                # ("FOR ALL "A" ALL "E" counts both", cobol2rust#32).
+                while (self.at_word("ALL") or self.at_word("LEADING")
+                       or self.at_word("TRAILING") or self.at_word("FIRST")):
+                    scope = self._inspect_scope()
+                    pat = self.parse_item()
+                    clauses.append({"op": "tally", "var": var,
+                                    "scope": scope, "pat": pat})
             elif self.at_word("REPLACING"):
                 self.next()
                 scope = self._inspect_scope()
@@ -2122,6 +2212,15 @@ class Parser:
                 rep = self.parse_item()
                 clauses.append({"op": "replace", "scope": scope, "pat": pat,
                                 "rep": rep})
+                # REPLACING accepts the same repeated pairs (#32).
+                while (self.at_word("ALL") or self.at_word("LEADING")
+                       or self.at_word("TRAILING") or self.at_word("FIRST")):
+                    scope = self._inspect_scope()
+                    pat = self.parse_item()
+                    self.expect_word("BY")
+                    rep = self.parse_item()
+                    clauses.append({"op": "replace", "scope": scope,
+                                    "pat": pat, "rep": rep})
             else:
                 break
         if not clauses:
@@ -2254,6 +2353,10 @@ class CobfrontParser:
                              "(nested and multiple programs are not)")
         self._doc = doc
         self.src_files = list(doc.get("files") or [])
+        # FILE-CONTROL's SELECT ... ASSIGN TO literals live on the
+        # program node (cobol2rust#33); CobfrontParser._fd applies them.
+        self._env_files = (((progs[0] if progs else {}).get("environment")
+                            or {}).get("files") or [])
 
     # -- helpers -------------------------------------------------------------
     @staticmethod
@@ -2329,6 +2432,13 @@ class CobfrontParser:
             else:
                 raise self.err(self._line(fd),
                                f"FD clause {o} is not supported")
+        # SELECT ... ASSIGN TO "literal" wins over VALUE OF FILE-ID
+        # (GnuCOBOL, cobol2rust#33).
+        for fc in self._env_files:
+            if fc.get("name", "").upper() == fd["name"].upper():
+                asg = fc.get("assign") or []
+                if asg and asg[0].startswith('"') and asg[0].endswith('"'):
+                    path = asg[0][1:-1]
         recs = fd.get("records", [])
         if not recs:
             raise self.err(self._line(fd), f"FD {fd['name']} has no record "
@@ -4958,9 +5068,17 @@ class CodeGen:
                     args.append(code)
                 else:
                     if pic.get("kind") == "float" and dec > 0:
-                        # integer part zero-padded to PIC width, fixed decimals
-                        w = pic.get("indig", 0) + dec + 1 + (1 if pic.get("signed") else 0)
-                        fmt.append("{:%s0%d.%d}" % ("+" if pic.get("signed") else "", w, dec))
+                        if pic.get("indig", 0) == 0:
+                            # PIC V99 has no integer digits at all:
+                            # GnuCOBOL displays the point with no leading
+                            # zero (".085", cobol2rust#31).
+                            fmt.append("{}")
+                            args.append(f"__vfmt({code}, {dec})")
+                            continue
+                        else:
+                            # integer part zero-padded to PIC width, fixed decimals
+                            w = pic.get("indig", 0) + dec + 1 + (1 if pic.get("signed") else 0)
+                            fmt.append("{:%s0%d.%d}" % ("+" if pic.get("signed") else "", w, dec))
                     else:
                         fmt.append("{:.%d}" % dec)
                     args.append(code)
@@ -5307,6 +5425,16 @@ class CodeGen:
                                      f"{o['file']}")
                 m = mode.lower().replace("-", "")
                 read_existing = m in ("input", "extend", "io")
+                if read_existing:
+                    # GnuCOBOL reports a failed OPEN INPUT/EXTEND/I-O and
+                    # exits 1 (cobol2rust#33); without this the program
+                    # silently sees an empty file.
+                    lines.append(
+                        'if !std::path::Path::new(%s).exists() {\n'
+                        '    eprintln!("libcob: error: file does not exist '
+                        '(status = 35) for file %s");\n'
+                        '    std::process::exit(1);\n}'
+                        % (self.rust_str(fd["path"]), o["file"]))
                 lines.append(
                     '__files.insert(%s.to_string(), __FileState {\n'
                     '    path: %s.to_string(), mode: %s.to_string(),\n'
@@ -5896,6 +6024,15 @@ fn __refmod_set(s: &str, start: i64, len: Option<i64>, v: &str, fill: bool) -> S
 // 6-digit integer part with dec=3, 9 extra digits render the noise itself
 // (-641223.927999999956) and truncate it away (-> .927).  Capping the
 // render at 15 - idigits places keeps the noise rounded off the string.
+fn __vfmt(v: f64, dec: u32) -> String {
+    // PIC V99 style display: no integer digits, so GnuCOBOL prints the
+    // point with no leading zero (".085", cobol2rust#31).
+    let s = format!("{:.*}", dec as usize, v);
+    if s.starts_with("0.") { s[1..].to_string() }
+    else if s.starts_with("-0.") { format!("-{}", &s[2..]) }
+    else { s }
+}
+
 fn __trunc_f64(x: f64, dec: u32) -> f64 {
     let mag = x.abs();
     let idig = if mag >= 1.0 { mag.log10().floor() as i32 + 1 } else { 0 };
@@ -6040,7 +6177,38 @@ fn __edit_fmt(v: f64, pic: &str) -> String {
     let mut si = 0usize;
     let mut fslot = 0usize;
     let mut sign_seen = false;
-    for k in 0..n {
+    // A run of 2+ '+'/'-' at the left of the picture is a floating
+    // insertion field (cobol2rust#34): sign and digits are right-aligned
+    // together across the L + k positions (PIC -(5)9.99 holds 12 as
+    // "    12.00" and -12345.67 as "-12345.67").  A single sign keeps the
+    // fixed-position model below.
+    let mut k0 = 0usize;
+    if (chars[0] == '+' || chars[0] == '-') && n > 1 {
+        let fs0 = chars[0];
+        let mut j = 0usize;
+        while j < n && chars[j] == fs0 { j += 1; }
+        let mut k = j;
+        while k < n && is_slot(chars[k]) { k += 1; }
+        if j >= 2 && k > j {
+            // cap = (L + k) - 1 integer digits, GnuCOBOL drops the overflow
+            let cap = k - 1;
+            let mut ipd2: Vec<char> = ip_s.chars().collect();
+            if ipd2.len() > cap { ipd2 = ipd2[ipd2.len() - cap..].to_vec(); }
+            let body: String = if neg || fs0 == '+' {
+                let mut t = String::new();
+                t.push(if neg { '-' } else { '+' });
+                for d in &ipd2 { t.push(*d); }
+                t
+            } else {
+                ipd2.iter().collect()
+            };
+            for _ in body.chars().count()..k { out.push(' '); }
+            out.push_str(&body);
+            sign_seen = neg;
+            k0 = k;
+        }
+    }
+    for k in k0..n {
         let c = chars[k];
         if c == '.' || c == 'V' {
             if c == '.' { out.push('.'); }
@@ -8202,6 +8370,12 @@ class MGen:
                     path = '&m.mem[%s..%s + %s].to_vec()' % (r.addr, r.addr, r.len)
                 else:
                     nm = asg[0] if asg else f
+                    # a quoted literal (ASSIGN TO "name") arrives with its
+                    # quotes; strip them so the path is used as written
+                    # (cobol2rust#33)
+                    if len(nm) >= 2 and nm.startswith('"') \
+                            and nm.endswith('"'):
+                        nm = nm[1:-1]
                     r = None
                     if len(nm) >= 2 and nm[0] == nm[-1] and nm[0] in ('"', "'"):
                         # a quoted ASSIGN TO "literal" names the file
@@ -8219,6 +8393,13 @@ class MGen:
                 self.out[-1] = self.out[-1][:-1]
                 self.ind += 1
                 self.status_store_code(f, 'if ok { b"00" } else { b"35" }')
+                if not fc.get('file_status'):
+                    # GnuCOBOL reports a failed OPEN and exits 1; without a
+                    # status item there is nowhere to store it, so stop the
+                    # program (cobol2rust#33).
+                    self.emit('if !ok { eprintln!("libcob: error: file does '
+                              'not exist (status = 35) for file %s"); '
+                              'std::process::exit(1); }' % f)
                 self.ind -= 1
                 self.emit('}')
 
