@@ -13,6 +13,9 @@ rustup-init.exe
 
 # Test-run data files (examples/probes create these in cwd)
 *.dat
+# ...except the checked-in fixtures machine examples READ (run_tests.py
+# copies examples/machine/<name>.dat into a fresh working directory)
+!examples/machine/*.dat
 
 # Sandbox / tool scratch
 .unsloth_sandbox
