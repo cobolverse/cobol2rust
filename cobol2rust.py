@@ -86,6 +86,7 @@ STMT_KEYWORDS = {
 
 TOKRE = re.compile(r"""
     (?P<str>\"[^\"]*\")
+  | (?P<hex>[Xx]\"[0-9A-Fa-f]*\")
   | (?P<num>\d+(?:\.\d+)?)
   | (?P<word>[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9][A-Za-z0-9]*)*)
   | (?P<op>>=|<=|<>|!=|[=<>+\-*/(),;.$:])
@@ -185,6 +186,16 @@ def lex(src):
                 continue
             if kind == "str":
                 toks.append(("str", v[1:-1], lineno))
+            elif kind == "hex":
+                # X"2D" is the character 0x2D, not the text "2D"
+                # (cobol2rust#39); decoding here lets every literal
+                # context -- VALUE, VALUE ALL, DISPLAY -- accept it.
+                digits = v[2:-1]
+                if len(digits) % 2:
+                    raise CobolError(f"line {lineno}: hex literal {v} has "
+                                     "an odd number of digits")
+                toks.append(("str", bytes.fromhex(digits).decode("latin-1"),
+                             lineno))
             elif kind == "num":
                 toks.append(("num", v, lineno))
             elif kind == "word":
@@ -918,6 +929,32 @@ class Parser:
                     raise CobolError(f"line {t[2]}: ALL needs a non-empty "
                                      "literal")
                 return {"k": "str", "v": v, "dec": 0, "fig": True}
+            if w == "FUNCTION":
+                # cobol2rust#36: FUNCTION name(args) inside an expression.
+                # The classic backend implements MOD (CodeGen.func); any
+                # other name is refused there with its own message.
+                self.next()
+                t2 = self.next()
+                if t2[0] != "word":
+                    raise CobolError(f"line {t[2]}: FUNCTION expects a "
+                                     "function name")
+                fname = t2[1].upper()
+                if not self.at_op("("):
+                    raise CobolError(f"line {t[2]}: FUNCTION {fname} "
+                                     "expects (")
+                self.next()
+                args = []
+                if not self.at_op(")"):
+                    args.append(self.parse_expr())
+                    while self.at_op(","):
+                        self.next()
+                        args.append(self.parse_expr())
+                    if not self.at_op(")"):
+                        raise CobolError(f"line {t[2]}: unbalanced ( in "
+                                         f"FUNCTION {fname}")
+                self.next()
+                return {"k": "func", "name": fname, "args": args, "dec": 0,
+                        "line": t[2]}
             if w in STMT_KEYWORDS:
                 raise CobolError(f"line {t[2]}: {w!r} used where an operand was expected")
             self.next()
@@ -2478,6 +2515,12 @@ class CobfrontParser:
             return self._num(lit["value"])
         if kind == "Alphanumeric":
             return {"k": "str", "v": lit["value"], "dec": 0}
+        if kind == "Hex":
+            # cobol2rust#39: X"2D" is the character 0x2D ('-'), not the
+            # text "2D" -- decode the hex digits to the bytes they name
+            return {"k": "str",
+                    "v": bytes.fromhex(lit["value"]).decode("latin-1"),
+                    "dec": 0}
         raise self.err(line, f"literal {lit['text']} is not supported")
 
     _FIG = {"Zero": None, "Space": " ", "HighValue": "\xff",
@@ -2498,10 +2541,15 @@ class CobfrontParser:
         if t == "Figurative":
             return self._fig(v["fig"], line)
         if t == "AllLiteral":
-            if not v["lit"]["value"]:
+            lit = v["lit"]
+            if not lit["value"]:
                 raise self.err(line, "ALL needs a non-empty literal")
-            return {"k": "str", "v": v["lit"]["value"], "dec": 0,
-                    "fig": True}
+            # cobol2rust#39: ALL X"2D" repeats the dash, not "2D" --
+            # decode hex literals the way the machine backend's
+            # m_lit_bytes already does
+            s = (bytes.fromhex(lit["value"]).decode("latin-1")
+                 if lit.get("kind") == "Hex" else lit["value"])
+            return {"k": "str", "v": s, "dec": 0, "fig": True}
         raise self.err(line, f"unsupported VALUE {t}")
 
     def _ident(self, idn):
@@ -2545,8 +2593,19 @@ class CobfrontParser:
         if t == "AllLiteral":
             return self._value(op, line)
         if t == "Function":
-            raise self.err(line, f"FUNCTION {op['call']['name']} is not "
-                           "supported")
+            # cobol2rust#36: cobfront reports intrinsic calls as Function;
+            # pass them through as func nodes and let CodeGen.func decide
+            # which ones the classic backend implements.
+            call = op["call"]
+            if call.get("refmod"):
+                raise self.err(line, "reference-modified FUNCTION is not "
+                               "supported")
+            if call.get("modifier"):
+                raise self.err(line, "FUNCTION modifiers are not supported")
+            return {"k": "func", "name": call["name"].upper(),
+                    "args": [self._expr(a, line)
+                             for a in call.get("args") or []],
+                    "dec": 0, "line": line}
         raise self.err(line, f"{t} is not supported")
 
     def _expr(self, e, line):
@@ -3907,6 +3966,8 @@ class CodeGen:
                     rc = f"({rc} as f64)"
                 return f"({lc} / {rc})", "f64"
             return f"({lc} {node['op']} {rc})", "i64"
+        if k == "func":
+            return self.func(node)
         if k == "cmp":
             lc, lt = self.expr(node["l"])
             rc, rt = self.expr(node["r"])
@@ -3917,6 +3978,40 @@ class CodeGen:
         if k == "cond":
             return self.cond(node), "bool"
         raise CobolError(f"cannot compile expression node {k!r}")
+
+    def func(self, node):
+        """FUNCTION calls (cobol2rust#36).  The classic backend implements
+        MOD; GnuCOBOL 3.2's MOD takes the sign of the divisor (floor
+        modulo, like Python's %) and gives 0 for a zero divisor -- the
+        machine runtime's fmod/qfmod agree, so both backends match cobc.
+        Anything else names itself and points at --backend machine."""
+        name = node["name"].upper()
+        line = node.get("line", "?")
+        if name != "MOD":
+            raise CobolError(f"line {line}: FUNCTION {name} is not supported "
+                             "by the classic backend "
+                             "(--backend machine supports more functions)")
+        args = node.get("args") or []
+        if len(args) != 2:
+            raise CobolError(f"line {line}: FUNCTION MOD takes two "
+                             "arguments")
+        lc, lt = self.expr(args[0])
+        rc, rt = self.expr(args[1])
+        if "f64" in (lt, rt):
+            if lt == "i64":
+                lc = f"({lc} as f64)"
+            if rt == "i64":
+                rc = f"({rc} as f64)"
+            zero = "0.0"
+            cont = "r != 0.0 && ((r < 0.0) != (b < 0.0))"
+            ty = "f64"
+        else:
+            zero = "0"
+            cont = "r != 0 && ((r < 0) != (b < 0))"
+            ty = "i64"
+        code = (f"{{ let b = {rc}; if b == {zero} {{ {zero} }} else "
+                f"{{ let r = ({lc}) % b; if {cont} {{ r + b }} else {{ r }} }} }}")
+        return code, ty
 
     def cond(self, c):
         parts = []
@@ -8108,11 +8203,19 @@ class MGen:
                 else:
                     nm = asg[0] if asg else f
                     r = None
-                    for it in self.pr.sym.get(nm.upper(), []):
-                        r = self.ref({'name': nm, 'qualifiers': [], 'refmod': None, 'subscripts': []})
-                        break
-                    path = ('&m.mem[%s..%s + %s].to_vec()' % (r.addr, r.addr, r.len)) if r else m_rbytes(nm.encode()) + '.to_vec()'
-                self.emit('{ let p = %s; let ok = m.fopen(%d, &p); ' % (path, fi['slot']) + '}')
+                    if len(nm) >= 2 and nm[0] == nm[-1] and nm[0] in ('"', "'"):
+                        # a quoted ASSIGN TO "literal" names the file
+                        # directly (cobol2rust#33 on the machine backend,
+                        # noted in #37): cobfront keeps the quotes in the
+                        # string, and GnuCOBOL gives the literal precedence
+                        path = m_rbytes(nm[1:-1].encode()) + '.to_vec()'
+                    else:
+                        for it in self.pr.sym.get(nm.upper(), []):
+                            r = self.ref({'name': nm, 'qualifiers': [], 'refmod': None, 'subscripts': []})
+                            break
+                        path = ('&m.mem[%s..%s + %s].to_vec()' % (r.addr, r.addr, r.len)) if r else m_rbytes(nm.encode()) + '.to_vec()'
+                line = 'true' if fc.get('organization') == 'LineSequential' else 'false'
+                self.emit('{ let p = %s; let ok = m.fopen(%d, &p, %s); ' % (path, fi['slot'], line) + '}')
                 self.out[-1] = self.out[-1][:-1]
                 self.ind += 1
                 self.status_store_code(f, 'if ok { b"00" } else { b"35" }')
@@ -8138,9 +8241,12 @@ class MGen:
         if s.get('into'):
             mdie('READ INTO is not supported yet')
         on, off = self.handlers(s, 'AtEnd')
-        self.emit('if m.fread(%d, %d, %d) {' % (fi['slot'], fi['base'], fi['size']))
+        # 06 (LINE SEQUENTIAL: more chunks of the line follow) is a
+        # successful read, not AT END (cobol2rust#37)
+        self.emit('let __fst = m.fread(%d, %d, %d);' % (fi['slot'], fi['base'], fi['size']))
+        self.emit('if __fst != -1 {')
         self.ind += 1
-        self.status_store_code(f, 'b"00"')
+        self.status_store_code(f, 'if __fst == 6 { b"06" } else { b"00" }')
         self.stmts(off or [])
         self.ind -= 1
         self.emit('} else {')
@@ -8315,17 +8421,30 @@ def json_str(x):
 
 MACHINE_MAIN = r'''
 fn main() {
-    let child = std::thread::Builder::new()
-        .stack_size(@STACK@ << 20)
-        .spawn(|| {
-            let mut m = M::new(STATIC, NFILES);
-            init(&mut m);
-            @ENTRY@(&mut m, &[]);
-            m.stop();
-        })
-        .unwrap();
-    let _ = child.join();
-    std::process::exit(1);
+    // The big-stack thread is for native targets, where deep COBOL call
+    // chains need room.  wasm32-wasip1 has no threads (cobol2rust#38), so
+    // there the program runs directly on the main stack.
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let child = std::thread::Builder::new()
+            .stack_size(@STACK@ << 20)
+            .spawn(|| {
+                let mut m = M::new(STATIC, NFILES);
+                init(&mut m);
+                @ENTRY@(&mut m, &[]);
+                m.stop();
+            })
+            .unwrap();
+        let _ = child.join();
+        std::process::exit(1);
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let mut m = M::new(STATIC, NFILES);
+        init(&mut m);
+        @ENTRY@(&mut m, &[]);
+        m.stop();
+    }
 }
 '''
 
@@ -8333,7 +8452,7 @@ MACHINE_RUNTIME = r'''// Generated by cobol2rust (machine backend). Do not edit.
 #![allow(unused_mut, unused_variables, unused_labels, unreachable_code, non_snake_case,
          dead_code, unused_assignments, unused_parens, unused_braces, unreachable_patterns,
          clippy::all)]
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 #[allow(unused_imports)]
 use std::convert::TryInto;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -8363,6 +8482,11 @@ pub struct M {
     mem: Vec<u8>,
     out: std::io::BufWriter<std::io::Stdout>,
     files: Vec<Option<std::io::BufReader<std::fs::File>>>,
+    // LINE SEQUENTIAL (cobol2rust#37): the bytes of the current line not
+    // yet served, one buffer per file slot.  None = not a line file (or
+    // closed); Some(v) = a line file with v bytes pending (empty right
+    // after an empty line, before the next read fills it).
+    lbuf: Vec<Option<Vec<u8>>>,
     depth: usize,
 }
 
@@ -8370,7 +8494,9 @@ impl M {
     fn new(n: usize, nf: usize) -> M {
         let mut files = Vec::new();
         for _ in 0..nf { files.push(None); }
-        M { mem: vec![0u8; n], out: std::io::BufWriter::with_capacity(1 << 16, std::io::stdout()), files, depth: 0 }
+        let mut lbuf = Vec::new();
+        for _ in 0..nf { lbuf.push(None); }
+        M { mem: vec![0u8; n], out: std::io::BufWriter::with_capacity(1 << 16, std::io::stdout()), files, lbuf, depth: 0 }
     }
     fn stop(&mut self) -> ! {
         let _ = self.out.flush();
@@ -8399,27 +8525,62 @@ impl M {
             let _ = self.out.write_all(b);
         }
     }
-    fn fopen(&mut self, slot: usize, path: &[u8]) -> bool {
+    fn fopen(&mut self, slot: usize, path: &[u8], line: bool) -> bool {
         let p = String::from_utf8_lossy(path).trim_end_matches(|c| c == ' ' || c == '\0').to_string();
         match std::fs::File::open(&p) {
-            Ok(f) => { self.files[slot] = Some(std::io::BufReader::new(f)); true }
+            Ok(f) => {
+                self.files[slot] = Some(std::io::BufReader::new(f));
+                self.lbuf[slot] = if line { Some(Vec::new()) } else { None };
+                true
+            }
             Err(_) => false,
         }
     }
-    fn fclose(&mut self, slot: usize) { self.files[slot] = None; }
-    fn fread(&mut self, slot: usize, a: usize, n: usize) -> bool {
-        let M { mem, files, .. } = self;
-        let f = match files[slot].as_mut() { Some(f) => f, None => return false };
-        let mut got = 0;
-        while got < n {
-            match f.read(&mut mem[a + got..a + n]) {
-                Ok(0) => break,
-                Ok(k) => got += k,
-                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+    fn fclose(&mut self, slot: usize) { self.files[slot] = None; self.lbuf[slot] = None; }
+    // Returns the record status: -1 at end of file, 0 for a whole record,
+    // or 6 while a LINE SEQUENTIAL line still has bytes left (GnuCOBOL
+    // reports 06 for every chunk of a line but the last, cobol2rust#37).
+    fn fread(&mut self, slot: usize, a: usize, n: usize) -> i32 {
+        let M { mem, files, lbuf, .. } = self;
+        let f = match files[slot].as_mut() { Some(f) => f, None => return -1 };
+        if let Some(buf) = &mut lbuf[slot] {
+            if buf.is_empty() {
+                // pull the next line (its \n is not part of the record)
+                let mut line = Vec::new();
+                loop {
+                    match f.read_until(b'\n', &mut line) {
+                        Ok(0) => return -1,
+                        Ok(_) => break,
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return -1,
+                    }
+                }
+                if line.last() == Some(&b'\n') { line.pop(); }
+                *buf = line;
             }
         }
-        got == n
+        let take = match lbuf[slot] {
+            Some(ref buf) => n.min(buf.len()),
+            None => {
+                let mut got = 0;
+                while got < n {
+                    match f.read(&mut mem[a + got..a + n]) {
+                        Ok(0) => break,
+                        Ok(k) => got += k,
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                if got < n { return -1; }
+                return 0;
+            }
+        };
+        if let Some(buf) = lbuf[slot].as_mut() {
+            mem[a..a + take].copy_from_slice(&buf[..take]);
+            buf.drain(..take);
+            mem[a + take..a + n].fill(b' ');
+        }
+        if lbuf[slot].as_ref().map_or(false, |b| !b.is_empty()) { 6 } else { 0 }
     }
 }
 
