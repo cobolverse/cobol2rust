@@ -5600,13 +5600,17 @@ class CodeGen:
                 if read_existing:
                     # GnuCOBOL reports a failed OPEN INPUT/EXTEND/I-O and
                     # exits 1 (cobol2rust#33); without this the program
-                    # silently sees an empty file.
+                    # silently sees an empty file. In a --trace build the
+                    # exit records "end" first, so the run log stays
+                    # well-formed for cobrewind / trace_check (the normal
+                    # exit path does the same with RETURN-CODE).
+                    end_rec = "__rw_end(&ctx, 1);\n    " if self.trace else ""
                     lines.append(
                         'if !std::path::Path::new(%s).exists() {\n'
                         '    eprintln!("libcob: error: file does not exist '
                         '(status = 35) for file %s");\n'
-                        '    std::process::exit(1);\n}'
-                        % (self.rust_str(fd["path"]), o["file"]))
+                        '    %sstd::process::exit(1);\n}'
+                        % (self.rust_str(fd["path"]), o["file"], end_rec))
                 lines.append(
                     '__files.insert(%s.to_string(), __FileState {\n'
                     '    path: %s.to_string(), mode: %s.to_string(),\n'
