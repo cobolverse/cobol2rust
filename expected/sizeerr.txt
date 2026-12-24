@@ -1,0 +1,15 @@
+ovf-add
+A=95
+ok-addx
+X=15
+ok-neg
+U=50
+ovf-dec
+D=00.00
+ovf-mul
+M=0100
+Q=999
+ovf-div2
+Q=999
+ovf-rnd
+Z=0.0
