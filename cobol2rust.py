@@ -87,7 +87,7 @@ STMT_KEYWORDS = {
 TOKRE = re.compile(r"""
     (?P<str>\"[^\"]*\")
   | (?P<hex>[Xx]\"[0-9A-Fa-f]*\")
-  | (?P<num>\d+(?:\.\d+)?)
+  | (?P<num>\d+(?:\.\d+)?|\.\d+)
   | (?P<word>[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9][A-Za-z0-9]*)*)
   | (?P<op>>=|<=|<>|!=|[=<>+\-*/(),;.$:])
   | (?P<ws>\s+)
@@ -212,7 +212,7 @@ def lex(src):
 
 EDIT_INSERT = "$,*+-B"  # pure insertion / floating / sign / blank pic chars
 
-_PAREN_RE = re.compile(r"([9Z$*0])\((\d+)\)")
+_PAREN_RE = re.compile(r"([9Z$*0+\-])\((\d+)\)")
 
 
 def expand_pic_parens(pic):
@@ -229,7 +229,10 @@ def parse_pic(pic):
     underlying unedited picture: '.' acts as implied 'V', '0' as '9', and
     the insertion characters are ignored.
     """
-    raw = pic.upper().replace(" ", "")
+    # Repetition parens are expanded first (9(3), A(5), and the sign runs
+    # -(5)/+(3) of cobol2rust#34 all become literal characters here, so
+    # every later pass sees one plain picture string).
+    raw = expand_pic_parens(pic.upper().replace(" ", ""))
     signed = raw.startswith("S")
     p = raw[1:] if signed else raw
     has_edit = any(c in p for c in EDIT_INSERT) or "." in p or "Z" in p
@@ -243,15 +246,41 @@ def parse_pic(pic):
         # capacity, so they map to '9' here; __edit_fmt gets the raw picture.
         signed = signed or "-" in p or "+" in p
         under = []
-        for c in p:
-            if c in ",B+-":
+        i, nch = 0, len(p)
+        while i < nch:
+            c = p[i]
+            if c in "+-":
+                # A run of 2+ '+'/'-' is a floating insertion field
+                # (cobol2rust#34): L sign positions plus k digit slots
+                # hold L + k - 1 integer digits (GnuCOBOL drops the
+                # overflow) and __edit_fmt right-aligns sign and digits
+                # across the L + k positions together.  A single sign
+                # stays a fixed position (PIC +ZZ9.99 holds -42.50 as
+                # "- 42.50") and is skipped as before.
+                j = i
+                while j < nch and p[j] == c:
+                    j += 1
+                k = j
+                while k < nch and p[k] in "$*0Z9":
+                    k += 1
+                if j - i >= 2 and k > j:
+                    under.append("9" * (k - i - 1))
+                    i = k
+                    continue
+                i = j
+                continue
+            if c in ",B":
+                i += 1
                 continue
             if c in "$*" or c == "0":
                 under.append("9")
+                i += 1
             elif c == ".":
                 under.append("V")
+                i += 1
             else:
                 under.append(c)
+                i += 1
         under = "".join(under)
     else:
         under = p
@@ -268,7 +297,7 @@ def _parse_pic_under(p, signed, pic):
         out, i = [], 0
         while i < len(seg):
             c = seg[i]
-            if c not in "9VXZ":
+            if c not in "9VXZA":
                 raise CobolError(f"unsupported PIC character {c!r} in {pic!r}")
             if i + 1 < len(seg) and seg[i + 1] == "(":
                 j = seg.find(")", i)
@@ -288,9 +317,13 @@ def _parse_pic_under(p, signed, pic):
         int_part, dec_part = expand(p), ""
 
     if not int_part:
-        int_part = "9"
+        # PIC V999 / .99: the V is the implied point with NO integer
+        # digits (GnuCOBOL displays ".085", cobol2rust#31); a picture
+        # that is not a bare V keeps the one-digit guard.
+        int_part = "" if "V" in p else "9"
 
-    is_str = "X" in (int_part + dec_part) or "X" in p
+    is_str = ("X" in (int_part + dec_part) or "X" in p
+              or "A" in (int_part + dec_part) or "A" in p)
     if is_str:
         return {"kind": "str", "len": len(int_part) + len(dec_part),
                 "signed": signed, "indig": 0, "dec": 0}
@@ -332,6 +365,7 @@ class Parser:
         self.items = []          # data items
         self.paragraphs = []     # {'name', 'body'}
         self.files = {}          # FD registry: NAME -> {name, path, rec}
+        self.selects = {}        # ENVIRONMENT: FD name -> ASSIGN TO literal
         self._pending_fd = None  # FD awaiting its record entry
         self.program = None
         self._filler_seq = 0     # unique internal names for FILLER items
@@ -417,6 +451,9 @@ class Parser:
                 break
             if t[0] == "word" and t[1].upper() in ("DATA", "PROCEDURE"):
                 break
+            if t[0] == "word" and t[1].upper() == "ENVIRONMENT":
+                self.parse_environment()
+                continue
             if self.at_dot():
                 self.next()          # entry terminator; keep scanning
                 continue
@@ -438,6 +475,46 @@ class Parser:
         if not self.paragraphs:
             self.paragraphs.append({"name": None, "body": [], "sec": None})
         return self
+
+    # -- ENVIRONMENT DIVISION ------------------------------------------------
+
+    def parse_environment(self):
+        """ENVIRONMENT DIVISION (cobol2rust#33): FILE-CONTROL's
+        SELECT ... ASSIGN TO "literal" entries.  GnuCOBOL gives a quoted
+        ASSIGN literal precedence over both the FD's VALUE OF FILE-ID and
+        the <name>.dat default, so the literals are collected here and
+        applied when the FD is registered.  Clauses the classic backend
+        does not model (ORGANIZATION, RESERVE, ...) are skipped."""
+        self.next()                    # ENVIRONMENT
+        self.expect_word("DIVISION")
+        self.expect_dot()
+        while True:
+            t = self.peek()
+            if t[0] == "eof":
+                break
+            if t[0] == "word" and t[1].upper() in ("DATA", "PROCEDURE"):
+                break
+            if t[0] == "word" and t[1].upper() == "SELECT":
+                self.next()
+                fname = self.ident()
+                assign = None
+                while not self.at_dot() and self.peek()[0] != "eof":
+                    if self.at_word("ASSIGN"):
+                        self.next()
+                        self.expect_word("TO")
+                        t = self.next()
+                        if t[0] == "str":
+                            assign = t[1]   # lex() already stripped quotes
+                        # an unquoted ASSIGN TO names a runtime item; the
+                        # classic backend has no such machinery -> default
+                    else:
+                        self.next()
+                if self.at_dot():
+                    self.next()
+                if assign is not None:
+                    self.selects[fname] = assign
+                continue
+            self.next()              # section headers and other entries
 
     # -- DATA DIVISION ------------------------------------------------------
     def parse_data_division(self):
@@ -500,6 +577,21 @@ class Parser:
                 self.next()                  # informational clause: ignored
         self.expect_dot()
         self._pending_fd = {"name": fname, "path": path}
+
+    def _pic_clause(self, item):
+        """PIC [IS] <picture> on a record entry: fills pic/picinfo/type/len/dec.
+        Shared by the leading-PIC path and entries that put OCCURS before PIC
+        (05 T OCCURS 3 TIMES PIC X(5), cobol2rust#40)."""
+        self.next()                       # the PIC / PICTURE word
+        self.eat_word("IS")
+        pic = self.read_pic()
+        item["pic"] = pic
+        info = parse_pic(pic)
+        item["picinfo"] = info
+        item["type"] = {"int": "i64", "float": "f64", "str": "str"}[info["kind"]]
+        item["len"] = info["len"]
+        item["dec"] = info["dec"]
+        return pic
 
     def _occurs_clause(self, item):
         """OCCURS n [TO m] [TIMES] [DEPENDING ON var] on an elementary item
@@ -609,15 +701,7 @@ class Parser:
         # optional PIC
         pic = None
         if self.at_word("PIC") or self.at_word("PICTURE"):
-            self.next()
-            self.eat_word("IS")
-            pic = self.read_pic()
-            item["pic"] = pic
-            info = parse_pic(pic)
-            item["picinfo"] = info
-            item["type"] = {"int": "i64", "float": "f64", "str": "str"}[info["kind"]]
-            item["len"] = info["len"]
-            item["dec"] = info["dec"]
+            pic = self._pic_clause(item)
 
             # optional VALUE [IS]
             if self.at_word("VALUE") or self.at_word("VALUES"):
@@ -633,7 +717,11 @@ class Parser:
             item["dec"] = 0
             # skip to the terminating period of the entry
             while not self.at_dot() and self.peek()[0] != "eof":
-                if self.at_word("PIC"):
+                if self.at_word("PIC") or self.at_word("PICTURE"):
+                    # OCCURS before PIC (05 T OCCURS 3 TIMES PIC X(5)):
+                    # parse the picture here; the clause tail below picks
+                    # up any trailing USAGE/VALUE before the final dot
+                    self._pic_clause(item)
                     break
                 if self.at_word("COMP-3") or self.at_word("PACKED-DECIMAL"):
                     item["usage"] = "comp3"
@@ -731,8 +819,13 @@ class Parser:
                     self.expect_word("FILE-ID")
                     self.eat_word("IS")
                     fd["path"] = self.next()[1]
-                else:
-                    fd["path"] = fd["name"].lower() + ".dat"
+            # SELECT ... ASSIGN TO "literal" wins over VALUE OF FILE-ID
+            # (GnuCOBOL gives ASSIGN the precedence, cobol2rust#33) and
+            # over the <name>.dat default.
+            fd["path"] = self.selects.get(
+                fd["name"],
+                fd["path"] if fd["path"] is not None
+                else fd["name"].lower() + ".dat")
             self.files[fd["name"]] = fd
             self._pending_fd = None
             self._last_fd = fd["name"]
@@ -830,7 +923,7 @@ class Parser:
         return {"k": "cond", "clauses": clauses, "ops": ops}
 
     def read_pic(self):
-        PICW = re.compile(r"[0-9SVXZPB]+")
+        PICW = re.compile(r"[0-9SVXZPBA]+")
         pl = None                      # line the picture started on
         chars = ""
         while True:
@@ -845,7 +938,7 @@ class Parser:
                 w = t[1].upper()
                 if w in STMT_KEYWORDS or w.startswith("VALUE"):
                     break
-                if PICW.fullmatch(w) and w[0] in "0123456789SVXZPB":
+                if PICW.fullmatch(w) and w[0] in "0123456789SVXZPBA":
                     chars += w
                     self.next()
                     continue
@@ -1299,8 +1392,13 @@ class Parser:
         if self.eat_word("GIVING"):
             giving = self.parse_item()
         rounded = self.eat_word("ROUNDED")
+        end_kw = "END-" + kind.upper()
+        on_body, noton_body = self._parse_size_error(end_kw)
+        if self.at_word(end_kw):
+            self.next()
         return {"k": kind, "terms": terms, "dest": dest, "mode": mode,
-                "giving": giving, "rounded": rounded, "closed": False}
+                "giving": giving, "rounded": rounded,
+                "onsize": on_body, "notonsize": noton_body, "closed": False}
 
     # MULTIPLY / DIVIDE
     def st_multiply(self):
@@ -1312,8 +1410,12 @@ class Parser:
         if self.eat_word("GIVING"):
             giving = self.parse_item()
         rounded = self.eat_word("ROUNDED")
+        on_body, noton_body = self._parse_size_error("END-MULTIPLY")
+        if self.at_word("END-MULTIPLY"):
+            self.next()
         return {"k": "multiply", "a": a, "b": b, "giving": giving,
-                "rounded": rounded, "closed": False}
+                "rounded": rounded,
+                "onsize": on_body, "notonsize": noton_body, "closed": False}
 
     def st_divide(self):
         self.next()
@@ -1336,8 +1438,12 @@ class Parser:
         rounded = self.eat_word("ROUNDED") or rounded
         if giving is None:
             raise CobolError("DIVIDE: GIVING clause required in cobol2rust v1")
+        on_body, noton_body = self._parse_size_error("END-DIVIDE")
+        if self.at_word("END-DIVIDE"):
+            self.next()
         return {"k": "divide", "a": a, "b": b, "giving": giving,
-                "remainder": remainder, "rounded": rounded, "closed": False}
+                "remainder": remainder, "rounded": rounded,
+                "onsize": on_body, "notonsize": noton_body, "closed": False}
 
     # COMPUTE
     def st_compute(self):
@@ -1351,8 +1457,12 @@ class Parser:
         self.next()
         expr = self.parse_expr()
         rounded = self.eat_word("ROUNDED") or rounded
+        on_body, noton_body = self._parse_size_error("END-COMPUTE")
+        if self.at_word("END-COMPUTE"):
+            self.next()
         return {"k": "compute", "dest": dest, "expr": expr,
-                "rounded": rounded, "closed": False}
+                "rounded": rounded,
+                "onsize": on_body, "notonsize": noton_body, "closed": False}
 
     # -- shared piece: a STRING/UNSTRING source with optional DELIMITED BY --
     def _delimited_src(self):
@@ -2114,6 +2224,14 @@ class Parser:
                     pat = self.parse_item()
                 clauses.append({"op": "tally", "var": var, "scope": scope,
                                 "pat": pat})
+                # A TALLYING phrase may list several scope+operand pairs
+                # ("FOR ALL "A" ALL "E" counts both", cobol2rust#32).
+                while (self.at_word("ALL") or self.at_word("LEADING")
+                       or self.at_word("TRAILING") or self.at_word("FIRST")):
+                    scope = self._inspect_scope()
+                    pat = self.parse_item()
+                    clauses.append({"op": "tally", "var": var,
+                                    "scope": scope, "pat": pat})
             elif self.at_word("REPLACING"):
                 self.next()
                 scope = self._inspect_scope()
@@ -2122,6 +2240,15 @@ class Parser:
                 rep = self.parse_item()
                 clauses.append({"op": "replace", "scope": scope, "pat": pat,
                                 "rep": rep})
+                # REPLACING accepts the same repeated pairs (#32).
+                while (self.at_word("ALL") or self.at_word("LEADING")
+                       or self.at_word("TRAILING") or self.at_word("FIRST")):
+                    scope = self._inspect_scope()
+                    pat = self.parse_item()
+                    self.expect_word("BY")
+                    rep = self.parse_item()
+                    clauses.append({"op": "replace", "scope": scope,
+                                    "pat": pat, "rep": rep})
             else:
                 break
         if not clauses:
@@ -2254,6 +2381,10 @@ class CobfrontParser:
                              "(nested and multiple programs are not)")
         self._doc = doc
         self.src_files = list(doc.get("files") or [])
+        # FILE-CONTROL's SELECT ... ASSIGN TO literals live on the
+        # program node (cobol2rust#33); CobfrontParser._fd applies them.
+        self._env_files = (((progs[0] if progs else {}).get("environment")
+                            or {}).get("files") or [])
 
     # -- helpers -------------------------------------------------------------
     @staticmethod
@@ -2329,6 +2460,13 @@ class CobfrontParser:
             else:
                 raise self.err(self._line(fd),
                                f"FD clause {o} is not supported")
+        # SELECT ... ASSIGN TO "literal" wins over VALUE OF FILE-ID
+        # (GnuCOBOL, cobol2rust#33).
+        for fc in self._env_files:
+            if fc.get("name", "").upper() == fd["name"].upper():
+                asg = fc.get("assign") or []
+                if asg and asg[0].startswith('"') and asg[0].endswith('"'):
+                    path = asg[0][1:-1]
         recs = fd.get("records", [])
         if not recs:
             raise self.err(self._line(fd), f"FD {fd['name']} has no record "
@@ -2789,7 +2927,9 @@ class CobfrontParser:
                 "dests": [self._ident(d) for d in s["to"]]}
 
     def _arith(self, kind, s, line, targets_key, mode):
-        self._handlers(s.get("handlers"), line, ())
+        h = self._handlers(s.get("handlers"), line,
+                           (("SizeError", False), ("SizeError", True),
+                            ("Overflow", False), ("Overflow", True)))
         if s.get("corresponding"):
             raise self.err(line, f"{kind.upper()} CORRESPONDING is not "
                            "supported")
@@ -2805,7 +2945,11 @@ class CobfrontParser:
                 "terms": [self._operand(o, line) for o in s["operands"]],
                 "dest": self._ident(targets[0]["ident"]), "mode": mode,
                 "giving": self._ident(giving[0]["ident"]) if giving else None,
-                "rounded": self._rounded(targets + giving)}
+                "rounded": self._rounded(targets + giving),
+                "onsize": h.get(("Overflow", False),
+                                h.get(("SizeError", False))),
+                "notonsize": h.get(("Overflow", True),
+                                   h.get(("SizeError", True)))}
 
     def _st_add(self, s, line):
         return self._arith("add", s, line, "to", "to")
@@ -2814,7 +2958,9 @@ class CobfrontParser:
         return self._arith("subtract", s, line, "from", "from")
 
     def _st_multiply(self, s, line):
-        self._handlers(s.get("handlers"), line, ())
+        h = self._handlers(s.get("handlers"), line,
+                           (("SizeError", False), ("SizeError", True),
+                            ("Overflow", False), ("Overflow", True)))
         giving = s.get("giving") or []
         if giving:
             if len(giving) > 1:
@@ -2830,10 +2976,16 @@ class CobfrontParser:
             g = None
         return {"k": "multiply", "a": self._operand(s["operand"], line),
                 "b": b, "giving": g,
-                "rounded": self._rounded(s["by"] + giving)}
+                "rounded": self._rounded(s["by"] + giving),
+                "onsize": h.get(("Overflow", False),
+                                h.get(("SizeError", False))),
+                "notonsize": h.get(("Overflow", True),
+                                   h.get(("SizeError", True)))}
 
     def _st_divide(self, s, line):
-        self._handlers(s.get("handlers"), line, ())
+        h = self._handlers(s.get("handlers"), line,
+                           (("SizeError", False), ("SizeError", True),
+                            ("Overflow", False), ("Overflow", True)))
         giving = s.get("giving") or []
         if not giving:
             raise CobolError("DIVIDE: GIVING clause required in cobol2rust v1")
@@ -2847,17 +2999,27 @@ class CobfrontParser:
         return {"k": "divide", "a": a, "b": b,
                 "giving": self._ident(giving[0]["ident"]),
                 "remainder": self._ident(rem) if rem else None,
-                "rounded": self._rounded(giving)}
+                "rounded": self._rounded(giving),
+                "onsize": h.get(("Overflow", False),
+                                h.get(("SizeError", False))),
+                "notonsize": h.get(("Overflow", True),
+                                   h.get(("SizeError", True)))}
 
     def _st_compute(self, s, line):
-        self._handlers(s.get("handlers"), line, ())
+        h = self._handlers(s.get("handlers"), line,
+                           (("SizeError", False), ("SizeError", True),
+                            ("Overflow", False), ("Overflow", True)))
         if len(s["targets"]) != 1:
             raise self.err(line, "COMPUTE with several receiving items is "
                            "not supported")
         tg = s["targets"][0]
         return {"k": "compute", "dest": self._ident(tg["ident"]),
                 "expr": self._expr(s["expr"], line),
-                "rounded": tg.get("rounded") is not None}
+                "rounded": tg.get("rounded") is not None,
+                "onsize": h.get(("Overflow", False),
+                                h.get(("SizeError", False))),
+                "notonsize": h.get(("Overflow", True),
+                                   h.get(("SizeError", True)))}
 
     def _st_accept(self, s, line):
         self._handlers(s.get("handlers"), line, ())
@@ -3981,12 +4143,24 @@ class CodeGen:
 
     def func(self, node):
         """FUNCTION calls (cobol2rust#36).  The classic backend implements
-        MOD; GnuCOBOL 3.2's MOD takes the sign of the divisor (floor
-        modulo, like Python's %) and gives 0 for a zero divisor -- the
-        machine runtime's fmod/qfmod agree, so both backends match cobc.
-        Anything else names itself and points at --backend machine."""
+        MOD, UPPER-CASE and LOWER-CASE (cobol2rust#42); GnuCOBOL 3.2's
+        MOD takes the sign of the divisor (floor modulo, like Python's %)
+        and gives 0 for a zero divisor -- the machine runtime's
+        fmod/qfmod agree, so both backends match cobc.  Anything else
+        names itself and points at --backend machine."""
         name = node["name"].upper()
         line = node.get("line", "?")
+        if name in ("UPPER-CASE", "LOWER-CASE"):
+            # M_ALNUM_FUNCS in the machine runtime has more still
+            args = node.get("args") or []
+            if len(args) != 1:
+                raise CobolError(f"line {line}: FUNCTION {name} takes one "
+                                 "argument")
+            ac, at = self.expr(args[0])
+            if at != "str":
+                ac = f"({ac}).to_string()"
+            meth = "to_uppercase" if name == "UPPER-CASE" else "to_lowercase"
+            return f"({ac}).{meth}()", "str"
         if name != "MOD":
             raise CobolError(f"line {line}: FUNCTION {name} is not supported "
                              "by the classic backend "
@@ -4071,16 +4245,27 @@ class CodeGen:
             return None
         it = self.item(node)
         pic = it.get("picinfo") or {}
-        if it["type"] not in ("i64", "f64") or pic.get("edit") \
+        if pic.get("edit"):
+            # A numeric-edited sending item contributes its edited image
+            # (cobol2rust#43): GnuCOBOL moves "         5" from a
+            # PIC ZZZZZZZZZZ9 item, not the bare "5".  __edit_fmt is the
+            # formatter DISPLAY uses; _string_image has the same rule.
+            if it["type"] not in ("i64", "f64"):
+                return None
+            code, _t = self.expr(node)
+            num = f"({code}) as f64" if it["type"] == "i64" else code
+            return (f'__edit_fmt({num}, '
+                    f'"{expand_pic_parens(pic["edit"])}")')
+        if it["type"] not in ("i64", "f64") \
                 or pic.get("kind") not in ("int", "float"):
             return None
+        code, _t = self.expr(node)
         if it["type"] != "i64" or pic.get("dec", 0):
             # cobc: "invalid MOVE statement"; the standard forbids it
             raise CobolError(
                 f"line {node.get('line', '?')}: {it['name']} is a "
                 "non-integer numeric item; it cannot be used as an "
                 "alphanumeric value")
-        code, _t = self.expr(node)
         w = pic.get("indig", 0)
         return f"format!(\"{{:0{w}}}\", (({code}) as i64).unsigned_abs())"
 
@@ -4180,17 +4365,23 @@ class CodeGen:
         ic, ity = self.expr(d["idx"])
         if ity == "str":
             raise CobolError(f"{d['name']}: subscript must be numeric")
+        # A String source must not be moved out of its field: MOVE A TO
+        # B(I) inside a loop left A empty and the next iteration failed
+        # to compile with E0382 (cobol2rust#41).  Clone instead; numeric
+        # values are Copy and need no clone.
+        v0 = (f"let __v0: String = ({value}).to_string();"
+              if vtype == "str" else f"let __v0 = ({value});")
         odo = it.get("odo")
         if odo:
             of = self._odo_field(odo, d["name"])
             guard = f"({ic}) >= 1 && ({ic}) <= (ctx.{of} as i64)"
-            return [f"let __v0 = ({value});",
+            return [v0,
                     f"let __si = (({ic}) - 1) as usize;",
                     f"if {guard} {{",
                     f"    if let Some(__e) = ctx.{it['field']}.get_mut(__si) "
                     f"{{ *__e = {self.conv('__v0', vtype, it)}; }}",
                     f"}}"]
-        return [f"let __v0 = ({value});",
+        return [v0,
                 f"let __si = (({ic}) - 1) as usize;",
                 f"if let Some(__e) = ctx.{it['field']}.get_mut(__si) "
                 f"{{ *__e = {self.conv('__v0', vtype, it)}; }}"]
@@ -4495,7 +4686,8 @@ class CodeGen:
             if s.get("notend"):
                 s["notend_id"] = nid
                 nid = self._assign_body(s["notend"], nid)
-        elif k in ("string", "unstring"):
+        elif k in ("string", "unstring", "add", "subtract", "multiply",
+                   "divide", "compute"):
             # ON/NOT ON SIZE ERROR bodies get their own labels right after
             # the statement; they end by falling through to the statement's ft.
             if s.get("onsize"):
@@ -4533,6 +4725,50 @@ class CodeGen:
         return paras[si], paras[sj]
 
     # -- statement emission ----------------------------------------------------
+    def _se_wrap(self, s, dit, val, vtype, store_lines, ft):
+        """Arithmetic store wrapped in [NOT] ON SIZE ERROR (cobol2rust#42).
+
+        GnuCOBOL (verified with cobc 3.2): a size error occurs when the
+        integer part of the result does not fit the receiver's integer
+        digits -- |v| >= 10^indig -- with ROUNDED applied before the
+        check and the sign irrelevant (an unsigned receiver drops it on
+        store, so -50 into PIC 9(2) stores 50 without an error).  ON
+        SIZE ERROR replaces the store; NOT ON SIZE ERROR runs after it;
+        a size error with neither phrase falls through silently (the
+        machine backend aborts like GnuCOBOL; classic has always
+        truncated silently and the goldens depend on it).  Receivers
+        whose picture we cannot size are not checked.
+        """
+        if not (s.get("onsize") or s.get("notonsize")):
+            return store_lines + [f"pc = {ft};"]
+        pic = dit.get("picinfo") or {}
+        if pic.get("kind") not in ("int", "float"):
+            return store_lines + [f"pc = {ft};"]
+        indig = pic.get("indig", 0)
+        on_t = s["onsize_id"] if s.get("onsize") else ft
+        not_t = s["notonsize_id"] if s.get("notonsize") else ft
+        v = "__ovv"
+        if indig >= 19:
+            cond = "false"      # beyond i64's range: always fits
+        elif vtype == "f64":
+            # the saturating cast maps huge magnitudes to i64::MAX
+            cond = f"((({v}) as i64).unsigned_abs() >= {10 ** indig}u64)"
+        else:
+            cond = f"(({v}).unsigned_abs() >= {10 ** indig}u64)"
+        lines = [f"{{ let {v} = ({val});",
+                 f"if {cond} {{ pc = {on_t}; }} else {{"]
+        lines += ["    " + ln for ln in store_lines]
+        lines += [f"    pc = {not_t};", "}}"]
+        return lines
+
+    def _se_bodies(self, s, ft):
+        """Emit the [NOT] ON SIZE ERROR bodies of an arithmetic statement
+        right after it (they end by falling through to ft, as for STRING)."""
+        if s.get("onsize"):
+            self.emit_stmts(s["onsize"], ft)
+        if s.get("notonsize"):
+            self.emit_stmts(s["notonsize"], ft)
+
     def L(self, sid, comment, lines):
         if isinstance(lines, str):
             lines = [lines]
@@ -4726,8 +4962,11 @@ class CodeGen:
                 val = f"({ca} + {gc2})" if k == "add" else f"({gc2} - {ca})"
                 if s.get("rounded"):
                     val, t = self._apply_rounded(val, t, git)
-                lines = self.store(s["giving"], val, t, git) + [f"pc = {ft};"]
+                lines = self._se_wrap(s, git, val, t,
+                                      self.store(s["giving"], val, t, git),
+                                      ft)
                 self.L(i, f"{k.upper()} ... GIVING", lines)
+                self._se_bodies(s, ft)
             else:
                 dit = self.item(s["dest"])
                 dc, dt = self.expr(s["dest"])
@@ -4739,8 +4978,11 @@ class CodeGen:
                 expr_t = "f64" if "f64" in (t,) else "i64"
                 if s.get("rounded"):
                     val, expr_t = self._apply_rounded(val, expr_t, dit)
-                lines = self.store(s["dest"], val, expr_t, dit) + [f"pc = {ft};"]
+                lines = self._se_wrap(s, dit, val, expr_t,
+                                      self.store(s["dest"], val, expr_t, dit),
+                                      ft)
                 self.L(i, f"{k.upper()} ... {'TO' if mode == 'to' else 'FROM'}", lines)
+                self._se_bodies(s, ft)
 
         elif k == "multiply":
             ac, at = self.expr(s["a"])
@@ -4751,11 +4993,16 @@ class CodeGen:
                 mv = f"({ac} * {bc})"
                 if s.get("rounded"):
                     mv, t = self._apply_rounded(mv, t, git)
-                lines = self.store(s["giving"], mv, t, git) + [f"pc = {ft};"]
+                lines = self._se_wrap(s, git, mv, t,
+                                      self.store(s["giving"], mv, t, git),
+                                      ft)
             else:
                 bit = self.item(s["b"])
-                lines = self.store(s["b"], f"({ac} * {bc})", t, bit) + [f"pc = {ft};"]
+                mv = f"({ac} * {bc})"
+                lines = self._se_wrap(s, bit, mv, t,
+                                      self.store(s["b"], mv, t, bit), ft)
             self.L(i, "MULTIPLY ... BY ...", lines)
+            self._se_bodies(s, ft)
 
         elif k == "divide":
             ac, at = self.expr(s["a"])
@@ -4807,9 +5054,14 @@ class CodeGen:
                 tmp = f"__rem{i}"
                 pre = [f"let {tmp} = {rv};"]
                 post = self.store(rem, tmp, rvt, rt)
-            lines = (pre + self.store(s["giving"], dv, "f64", git)
-                     + [f"pc = {ft};"] + post)
+            # SIZE ERROR guards the GIVING store; the REMAINDER store
+            # rides along inside the no-error branch, so a size error
+            # stores neither result.
+            lines = (pre + self._se_wrap(s, git, dv, "f64",
+                                         self.store(s["giving"], dv, "f64",
+                                                    git) + post, ft))
             self.L(i, "DIVIDE ... GIVING", lines)
+            self._se_bodies(s, ft)
 
         elif k == "compute":
             dit = self.item(s["dest"])
@@ -4820,8 +5072,10 @@ class CodeGen:
                 ec, et = self.expr(s["expr"])
                 if s.get("rounded"):
                     ec, et = self._apply_rounded(ec, et, dit)
-            lines = self.store(s["dest"], ec, et, dit) + [f"pc = {ft};"]
+            lines = self._se_wrap(s, dit, ec, et,
+                                  self.store(s["dest"], ec, et, dit), ft)
             self.L(i, "COMPUTE", lines)
+            self._se_bodies(s, ft)
 
         elif k == "sort":
             it = self.item(s["tbl"])
@@ -4958,9 +5212,17 @@ class CodeGen:
                     args.append(code)
                 else:
                     if pic.get("kind") == "float" and dec > 0:
-                        # integer part zero-padded to PIC width, fixed decimals
-                        w = pic.get("indig", 0) + dec + 1 + (1 if pic.get("signed") else 0)
-                        fmt.append("{:%s0%d.%d}" % ("+" if pic.get("signed") else "", w, dec))
+                        if pic.get("indig", 0) == 0:
+                            # PIC V99 has no integer digits at all:
+                            # GnuCOBOL displays the point with no leading
+                            # zero (".085", cobol2rust#31).
+                            fmt.append("{}")
+                            args.append(f"__vfmt({code}, {dec})")
+                            continue
+                        else:
+                            # integer part zero-padded to PIC width, fixed decimals
+                            w = pic.get("indig", 0) + dec + 1 + (1 if pic.get("signed") else 0)
+                            fmt.append("{:%s0%d.%d}" % ("+" if pic.get("signed") else "", w, dec))
                     else:
                         fmt.append("{:.%d}" % dec)
                     args.append(code)
@@ -5166,10 +5428,41 @@ class CodeGen:
             self.L(i, "STOP RUN", "pc = usize::MAX;")
 
         elif k == "inspect":
-            tit = self.item(s["tgt"])
+            tgt_node = s["tgt"]
+            tit = self.item(tgt_node)
             if tit["type"] != "str":
                 raise CobolError("INSPECT target must be a PIC X field")
-            lines = []
+            # The subject string: a plain field, or one element of a
+            # table (cobol2rust#42).  An element is operated on inside a
+            # get_mut guard -- an out-of-range subscript is a silent
+            # no-op, as everywhere else -- through a local __ins copy
+            # written back at the end.
+            if tgt_node.get("k") == "sub" and tit.get("occurs"):
+                ic, ity = self.expr(tgt_node["idx"])
+                if ity == "str":
+                    raise CobolError(f"{tgt_node['name']}: INSPECT target "
+                                     "subscript must be numeric")
+                odo = tgt_node.get("odo")
+                if odo:
+                    of = self._odo_field(odo, tgt_node["name"])
+                    guard = f"({ic}) >= 1 && ({ic}) <= (ctx.{of} as i64)"
+                    head = [f"{{ let __si = (({ic}) - 1) as usize;",
+                            f"  if {guard} {{",
+                            f"    if let Some(__e) = ctx.{tit['field']}"
+                            f".get_mut(__si) {{",
+                            f"      let mut __ins = __e.clone();"]
+                    tail = ["*__e = __ins;", "  } }", "}"]
+                else:
+                    head = [f"{{ let __si = (({ic}) - 1) as usize;",
+                            f"  if let Some(__e) = ctx.{tit['field']}"
+                            f".get_mut(__si) {{",
+                            f"    let mut __ins = __e.clone();"]
+                    tail = ["*__e = __ins;", "  }", "}"]
+                T = W = "__ins"
+            else:
+                head, tail = [], []
+                T = W = "ctx.%s" % tit["field"]
+            lines = list(head)
             for cl in s["clauses"]:
                 p = (self._inspect_str(cl["pat"])
                      if cl.get("pat") is not None else '""')
@@ -5178,19 +5471,17 @@ class CodeGen:
                     if cl["scope"] == "all":
                         lines.append(
                             "{ let __p = %s; let __r = %s; "
-                            "ctx.%s = ctx.%s.replace(__p, __r); }" % (p, r,
-                                                           tit["field"],
-                                                           tit["field"]))
+                            "%s = %s.replace(__p, __r); }" % (p, r, W, T))
                     elif cl["scope"] in ("leading", "trailing"):
                         lead = cl["scope"] == "leading"
                         lines.append(
                             "{ let __p = %s; let __r = %s; "
-                            "let __s = ctx.%s.clone(); let __n = %s; "
+                            "let __s = (%s).clone(); let __n = %s; "
                             "let __k = __n * __p.len(); "
-                            "ctx.%s = %s; }" % (
-                                p, r, tit["field"],
+                            "%s = %s; }" % (
+                                p, r, T,
                                 self._run_count("__s", "__p", lead),
-                                tit["field"],
+                                W,
                                 "format!(\"{}{}\", __r.repeat(__n), "
                                 "&__s[__k..])" if lead else
                                 "format!(\"{}{}\", &__s[..__s.len() - __k], "
@@ -5199,41 +5490,39 @@ class CodeGen:
                         fn = "find"
                         lines.append(
                             "{ let __p = %s; let __r = %s; "
-                            "let __s = ctx.%s.clone(); "
+                            "let __s = (%s).clone(); "
                             "match __s.%s(__p) { "
-                            "Some(__i) => ctx.%s = format!(\"{}{}{}\", "
+                            "Some(__i) => %s = format!(\"{}{}{}\", "
                             "&__s[..__i], __r, &__s[__i + __p.len()..]), "
-                            "None => {} } }" % (p, r, tit["field"], fn,
-                                                tit["field"]))
+                            "None => {} } }" % (p, r, T, fn,
+                                                W))
                 else:  # tally
                     cit = self.item(cl["var"])
                     if cl["scope"] == "all":
-                        cnt = "ctx.%s.matches(&(%s)).count() as i64" % (
-                            tit["field"], p)
+                        cnt = "(%s).matches(&(%s)).count() as i64" % (T, p)
                     elif cl["scope"] in ("leading", "trailing"):
-                        cnt = "({ let __s = &ctx.%s; let __p = %s; %s } " \
-                              "as i64)" % (tit["field"], p, self._run_count(
+                        cnt = "({ let __s = &(%s); let __p = %s; %s } " \
+                              "as i64)" % (T, p, self._run_count(
                                   "__s", "__p", cl["scope"] == "leading"))
                     elif cl["scope"] == "characters":
                         # FOR CHARACTERS (audit T07): the field length.
-                        cnt = ("ctx.%s.chars().count() as i64"
-                               % tit["field"])
+                        cnt = "(%s).chars().count() as i64" % T
                     elif cl["scope"] == "characters_before":
                         # characters before the first INITIAL occurrence;
                         # the whole field when the pattern is absent.
-                        cnt = ("{ let __s = &ctx.%s; let __p = %s; "
+                        cnt = ("{ let __s = &(%s); let __p = %s; "
                                "match __s.find(&__p) { "
                                "Some(__i) => __i as i64, "
                                "None => __s.chars().count() as i64 } }"
-                               % (tit["field"], p))
+                               % (T, p))
                     elif cl["scope"] == "characters_after":
                         # characters after the first INITIAL occurrence;
                         # zero when the pattern is absent.
-                        cnt = ("{ let __s = &ctx.%s; let __p = %s; "
+                        cnt = ("{ let __s = &(%s); let __p = %s; "
                                "match __s.find(&__p) { "
                                "Some(__i) => (__s.len() - __i - __p.len()) "
                                "as i64, "
-                               "None => 0 } }" % (tit["field"], p))
+                               "None => 0 } }" % (T, p))
                     else:
                         raise CobolError("INSPECT TALLYING FOR FIRST is not "
                                          "COBOL; use ALL or LEADING")
@@ -5247,6 +5536,7 @@ class CodeGen:
                     cnt = f"((ctx.{cit['field']}) + ({cnt}))"
                     lines.append("ctx.%s = %s;" % (cit["field"],
                                                    self.conv(cnt, "i64", cit)))
+            lines.extend(tail)
             lines.append(f"pc = {ft};")
             self.L(i, "INSPECT", lines)
 
@@ -5307,6 +5597,20 @@ class CodeGen:
                                      f"{o['file']}")
                 m = mode.lower().replace("-", "")
                 read_existing = m in ("input", "extend", "io")
+                if read_existing:
+                    # GnuCOBOL reports a failed OPEN INPUT/EXTEND/I-O and
+                    # exits 1 (cobol2rust#33); without this the program
+                    # silently sees an empty file. In a --trace build the
+                    # exit records "end" first, so the run log stays
+                    # well-formed for cobrewind / trace_check (the normal
+                    # exit path does the same with RETURN-CODE).
+                    end_rec = "__rw_end(&ctx, 1);\n    " if self.trace else ""
+                    lines.append(
+                        'if !std::path::Path::new(%s).exists() {\n'
+                        '    eprintln!("libcob: error: file does not exist '
+                        '(status = 35) for file %s");\n'
+                        '    %sstd::process::exit(1);\n}'
+                        % (self.rust_str(fd["path"]), o["file"], end_rec))
                 lines.append(
                     '__files.insert(%s.to_string(), __FileState {\n'
                     '    path: %s.to_string(), mode: %s.to_string(),\n'
@@ -5900,6 +6204,15 @@ fn __refmod_set(s: &str, start: i64, len: Option<i64>, v: &str, fill: bool) -> S
 // 6-digit integer part with dec=3, 9 extra digits render the noise itself
 // (-641223.927999999956) and truncate it away (-> .927).  Capping the
 // render at 15 - idigits places keeps the noise rounded off the string.
+fn __vfmt(v: f64, dec: u32) -> String {
+    // PIC V99 style display: no integer digits, so GnuCOBOL prints the
+    // point with no leading zero (".085", cobol2rust#31).
+    let s = format!("{:.*}", dec as usize, v);
+    if s.starts_with("0.") { s[1..].to_string() }
+    else if s.starts_with("-0.") { format!("-{}", &s[2..]) }
+    else { s }
+}
+
 fn __trunc_f64(x: f64, dec: u32) -> f64 {
     let mag = x.abs();
     if let Some(v) = __trunc_near(mag, dec) {
@@ -6072,7 +6385,38 @@ fn __edit_fmt(v: f64, pic: &str) -> String {
     let mut si = 0usize;
     let mut fslot = 0usize;
     let mut sign_seen = false;
-    for k in 0..n {
+    // A run of 2+ '+'/'-' at the left of the picture is a floating
+    // insertion field (cobol2rust#34): sign and digits are right-aligned
+    // together across the L + k positions (PIC -(5)9.99 holds 12 as
+    // "    12.00" and -12345.67 as "-12345.67").  A single sign keeps the
+    // fixed-position model below.
+    let mut k0 = 0usize;
+    if (chars[0] == '+' || chars[0] == '-') && n > 1 {
+        let fs0 = chars[0];
+        let mut j = 0usize;
+        while j < n && chars[j] == fs0 { j += 1; }
+        let mut k = j;
+        while k < n && is_slot(chars[k]) { k += 1; }
+        if j >= 2 && k > j {
+            // cap = (L + k) - 1 integer digits, GnuCOBOL drops the overflow
+            let cap = k - 1;
+            let mut ipd2: Vec<char> = ip_s.chars().collect();
+            if ipd2.len() > cap { ipd2 = ipd2[ipd2.len() - cap..].to_vec(); }
+            let body: String = if neg || fs0 == '+' {
+                let mut t = String::new();
+                t.push(if neg { '-' } else { '+' });
+                for d in &ipd2 { t.push(*d); }
+                t
+            } else {
+                ipd2.iter().collect()
+            };
+            for _ in body.chars().count()..k { out.push(' '); }
+            out.push_str(&body);
+            sign_seen = neg;
+            k0 = k;
+        }
+    }
+    for k in k0..n {
         let c = chars[k];
         if c == '.' || c == 'V' {
             if c == '.' { out.push('.'); }
@@ -8323,6 +8667,12 @@ class MGen:
                     path = '&m.mem[%s..%s + %s].to_vec()' % (r.addr, r.addr, r.len)
                 else:
                     nm = asg[0] if asg else f
+                    # a quoted literal (ASSIGN TO "name") arrives with its
+                    # quotes; strip them so the path is used as written
+                    # (cobol2rust#33)
+                    if len(nm) >= 2 and nm.startswith('"') \
+                            and nm.endswith('"'):
+                        nm = nm[1:-1]
                     r = None
                     if len(nm) >= 2 and nm[0] == nm[-1] and nm[0] in ('"', "'"):
                         # a quoted ASSIGN TO "literal" names the file
@@ -8340,6 +8690,13 @@ class MGen:
                 self.out[-1] = self.out[-1][:-1]
                 self.ind += 1
                 self.status_store_code(f, 'if ok { b"00" } else { b"35" }')
+                if not fc.get('file_status'):
+                    # GnuCOBOL reports a failed OPEN and exits 1; without a
+                    # status item there is nowhere to store it, so stop the
+                    # program (cobol2rust#33).
+                    self.emit('if !ok { eprintln!("libcob: error: file does '
+                              'not exist (status = 35) for file %s"); '
+                              'std::process::exit(1); }' % f)
                 self.ind -= 1
                 self.emit('}')
 

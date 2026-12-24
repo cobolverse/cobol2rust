@@ -1,0 +1,4 @@
+[HELLO WORLD         ]
+[mixed case          ]
+[ABC123]
+MR=002
