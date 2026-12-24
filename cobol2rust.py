@@ -578,6 +578,21 @@ class Parser:
         self.expect_dot()
         self._pending_fd = {"name": fname, "path": path}
 
+    def _pic_clause(self, item):
+        """PIC [IS] <picture> on a record entry: fills pic/picinfo/type/len/dec.
+        Shared by the leading-PIC path and entries that put OCCURS before PIC
+        (05 T OCCURS 3 TIMES PIC X(5), cobol2rust#40)."""
+        self.next()                       # the PIC / PICTURE word
+        self.eat_word("IS")
+        pic = self.read_pic()
+        item["pic"] = pic
+        info = parse_pic(pic)
+        item["picinfo"] = info
+        item["type"] = {"int": "i64", "float": "f64", "str": "str"}[info["kind"]]
+        item["len"] = info["len"]
+        item["dec"] = info["dec"]
+        return pic
+
     def _occurs_clause(self, item):
         """OCCURS n [TO m] [TIMES] [DEPENDING ON var] on an elementary item
         or a group (cobol2rust#10); the OCCURS word is next."""
@@ -686,15 +701,7 @@ class Parser:
         # optional PIC
         pic = None
         if self.at_word("PIC") or self.at_word("PICTURE"):
-            self.next()
-            self.eat_word("IS")
-            pic = self.read_pic()
-            item["pic"] = pic
-            info = parse_pic(pic)
-            item["picinfo"] = info
-            item["type"] = {"int": "i64", "float": "f64", "str": "str"}[info["kind"]]
-            item["len"] = info["len"]
-            item["dec"] = info["dec"]
+            pic = self._pic_clause(item)
 
             # optional VALUE [IS]
             if self.at_word("VALUE") or self.at_word("VALUES"):
@@ -710,7 +717,11 @@ class Parser:
             item["dec"] = 0
             # skip to the terminating period of the entry
             while not self.at_dot() and self.peek()[0] != "eof":
-                if self.at_word("PIC"):
+                if self.at_word("PIC") or self.at_word("PICTURE"):
+                    # OCCURS before PIC (05 T OCCURS 3 TIMES PIC X(5)):
+                    # parse the picture here; the clause tail below picks
+                    # up any trailing USAGE/VALUE before the final dot
+                    self._pic_clause(item)
                     break
                 if self.at_word("COMP-3") or self.at_word("PACKED-DECIMAL"):
                     item["usage"] = "comp3"
