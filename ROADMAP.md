@@ -476,7 +476,8 @@ EXTERNAL registers, BINARY/COMP-5 arithmetic, STRING/INSPECT and edited
 pictures in its printf runtime -- several programs in several files,
 which the classic one-program backend cannot model.
 - [x] `--backend machine` (auto when there are several sources, several
-      programs, or `--entry`): every data item lives in one byte array
+      programs -- nested ones too --, a LINKAGE SECTION or PROCEDURE
+      DIVISION USING, or `--entry`; golden examples/machine/nested.cbl): every data item lives in one byte array
       with GnuCOBOL's physical layout; EXTERNAL records by name;
       LOCAL-STORAGE frames and CALL temporaries on a stack in the same
       array; each program is a Rust function and its paragraphs a PC
@@ -484,10 +485,14 @@ which the classic one-program backend cannot model.
 - [x] CALL "literal" USING BY REFERENCE / CONTENT / VALUE, RETURNING
       (caller's RETURN-CODE kept), ON EXCEPTION, GOBACK, EXIT PROGRAM
       (no-op in the run unit's first program), RECURSIVE
+- [x] INITIALIZE (WITH FILLER, REPLACING; not yet TO VALUE / DEFAULT)
+      (golden examples/machine/initialize.cbl)
 - [x] Numerics as GnuCOBOL 3.1.2 stores them: DISPLAY (overpunch
       sign, optional EBCDIC), COMP-3, BINARY/COMP truncated to PIC digits
       and big-endian, COMP-5 native and untruncated, BINARY-LONG/DOUBLE,
       scaled (V) items, ROUNDED, ON SIZE ERROR; numeric-edited pictures
+- [x] Level-78 and CONSTANT entries: no storage, each use is the literal
+      (golden examples/machine/consts.cbl)
 - [x] Per-file cobc dialect flags from a first-line `cobc:` (or
       cobolc's `c2cob-cobc:`) comment: `-fsign=EBCDIC`, `-fnotrunc`,
       `-fbinary-size=`
@@ -498,11 +503,13 @@ which the classic one-program backend cannot model.
       ones a CALL could reach (a sibling nested program gives NULL)
 - [x] Reference modification and subscripts with division truncate each
       step like GnuCOBOL; CBL_AND/OR/XOR/NOT
+- [x] FUNCTION TRIM (LEADING / TRAILING) and STORED-CHAR-LENGTH
+      (golden examples/machine/trim.cbl)
 - [x] Goldens: examples/machine/*.cbl, expected output taken from
       `cobc -x` (not from this compiler); all 53 non-WASI tests of
       cobolc's own suite pass through C -> cobolc -> cobol2rust -> rustc
 - Not yet in the machine backend (loud error): OPEN/READ/WRITE beyond
-  INPUT, ACCEPT, UNSTRING, INITIALIZE, SORT, SEARCH, INSPECT REPLACING,
+  INPUT, ACCEPT, UNSTRING, INITIALIZE ... TO VALUE, SORT, SEARCH, INSPECT REPLACING,
   SET ... TO FALSE, CALL of a data-name. Use the classic backend for
   those (one program) -- it is still the default for a single program.
 - Known divergence: COMPUTE division is exact (rationals) where GnuCOBOL

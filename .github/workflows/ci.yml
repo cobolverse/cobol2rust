@@ -7,28 +7,26 @@ on:
 
 jobs:
   golden-suite:
-    name: golden suite (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build cobfront (the shared COBOL front end) pinned in tools/cobfront/Cargo.toml
-        shell: bash
-        run: tools/get-cobfront.sh
-      - name: Compile + run every example, diff against goldens (cobfront)
-        run: python run_tests.py
-        env:
-          COBOL2RUST_PARSER: cobfront
-      - name: The same with the built-in parser (the fallback without cobfront)
-        run: python run_tests.py
-        env:
-          COBOL2RUST_PARSER: legacy
-      - name: --trace builds (cobrewind's run log) on every example
-        run: python tools/trace_check.py
+    uses: cobolverse/.github/.github/workflows/cobol-ci.yml@main
+    with:
+      name: golden suite (${{ matrix.os }})
+      runs-on: ${{ matrix.os }}
+      python: "3.12"
+      rust: stable
+      run: |
+        echo "::group::Build cobfront (the shared COBOL front end) pinned in tools/cobfront/Cargo.toml"
+        tools/get-cobfront.sh
+        echo "::endgroup::"
+        echo "::group::Compile + run every example, diff against goldens (cobfront)"
+        COBOL2RUST_PARSER=cobfront python run_tests.py
+        echo "::endgroup::"
+        echo "::group::The same with the built-in parser (the fallback without cobfront)"
+        COBOL2RUST_PARSER=legacy python run_tests.py
+        echo "::endgroup::"
+        echo "::group::--trace builds (cobrewind's run log) on every example"
+        python tools/trace_check.py
+        echo "::endgroup::"

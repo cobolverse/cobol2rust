@@ -1,0 +1,14 @@
+[ab c]
+[ab c    ]
+[  ab c]
+stored length 0006
+trimmed length 0004
+[ab c        ]
+[AB C]
+[-42]
+[ann,bo,carla,                           ] 14
+[]
+[]
+[]
+trimmed length 0000
+stored length 0000

@@ -95,7 +95,7 @@ function fillStats() {
 
   const c = $("#f-commit");
   c.textContent = DATA.commit || "unknown";
-  if (DATA.commit) c.href = `https://github.com/iladin/cobol2rust/commit/${DATA.commit}`;
+  if (DATA.commit) c.href = `https://github.com/cobolverse/cobol2rust/commit/${DATA.commit}`;
   $("#f-date").textContent = DATA.generated;
   const t = DATA.tools;
   $("#f-tools").textContent = [`Python ${t.python}`, t.rustc, t.cobc].filter(Boolean).join(", ");
@@ -134,7 +134,7 @@ function hero() {
 let py = null, pyLoading = null, lastRust = "", lastName = "program";
 let cobfront = null;  // cobfront's WebAssembly build: COBOL -> JSON AST
 
-// cobfront (github.com/iladin/cobfront) is the COBOL front end that the
+// cobfront (github.com/cobolverse/cobfront) is the COBOL front end that the
 // command line uses too: it reads the source, COPY and all, and Python gets
 // its JSON. One request in, one reply out, over linear memory.
 async function loadCobfront(url) {
@@ -320,7 +320,7 @@ function outputPane(e) {
   if (e.gnucobol && e.gnucobol.verdict === "DIFF") {
     h = `<div class="outcmp">${h.replace("./" + esc(e.name), "cobol2rust: ./" + esc(e.name))}` +
       `<div class="pane term"><div class="pane-h"><span class="dot"></span>GnuCOBOL: cobc -x</div><pre>${hlOut(e.gnucobol.output.replace(/\n$/, ""))}</pre></div></div>` +
-      `<p class="note">The two disagree on this program. <a href="https://github.com/iladin/cobol2rust/blob/main/ROADMAP.md">ROADMAP.md</a> tracks known divergences; anything else is a bug worth an issue.</p>`;
+      `<p class="note">The two disagree on this program. <a href="https://github.com/cobolverse/cobol2rust/blob/main/ROADMAP.md">ROADMAP.md</a> tracks known divergences; anything else is a bug worth an issue.</p>`;
   } else if (e.gnucobol && e.gnucobol.note) {
     h += `<p class="note">GnuCOBOL 3.1 on the same file: <code>${esc(e.gnucobol.note)}</code></p>`;
   }

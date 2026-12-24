@@ -1,0 +1,8 @@
+n +0029
+gone
+item 01
+item 02
+item 03
+[hello   ] hello
+tag B
+show hello

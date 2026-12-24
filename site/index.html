@@ -19,7 +19,7 @@
     <a href="#how">How it works</a>
     <a href="#coverage">Coverage</a>
     <a href="#start">Get started</a>
-    <a class="gh" href="https://github.com/iladin/cobol2rust">GitHub</a>
+    <a class="gh" href="https://github.com/cobolverse/cobol2rust">GitHub</a>
   </nav>
 </header>
 
@@ -33,7 +33,7 @@
       no dependencies, and every example below was compiled, run and checked by CI on this commit.</p>
     <div class="cta">
       <a class="btn primary" href="#playground">Try it in your browser</a>
-      <a class="btn" href="https://github.com/iladin/cobol2rust">View the source</a>
+      <a class="btn" href="https://github.com/cobolverse/cobol2rust">View the source</a>
     </div>
   </div>
   <div class="hero-demo" aria-label="hello.cbl, the Rust it becomes, and its output">
@@ -55,7 +55,7 @@
   <div class="section-h">
     <h2>Playground</h2>
     <p>The real compiler, running in your browser on <a href="https://pyodide.org">Pyodide</a> (CPython compiled to
-      WebAssembly), with <a href="https://github.com/iladin/cobfront">cobfront</a>, the shared COBOL parser, as WebAssembly
+      WebAssembly), with <a href="https://github.com/cobolverse/cobfront">cobfront</a>, the shared COBOL parser, as WebAssembly
       in front of it. Nothing is sent to a server. The first translation downloads Python, about 10 MB, once.</p>
   </div>
   <div class="pg">
@@ -162,14 +162,14 @@
     <thead><tr><th>Probe</th><th>Feature</th><th>This build</th><th>Notes</th></tr></thead><tbody></tbody>
   </table></div>
   <p class="hint">A DIFF (runs, prints something else) or RUSTFAIL (emits Rust that does not compile) fails the build,
-    so neither can appear here. Source: <a href="https://github.com/iladin/cobol2rust/blob/main/docs/AUDIT.md">docs/AUDIT.md</a>
-    and <a href="https://github.com/iladin/cobol2rust/tree/main/tests/audit">tests/audit/</a>.</p>
+    so neither can appear here. Source: <a href="https://github.com/cobolverse/cobol2rust/blob/main/docs/AUDIT.md">docs/AUDIT.md</a>
+    and <a href="https://github.com/cobolverse/cobol2rust/tree/main/tests/audit">tests/audit/</a>.</p>
 </section>
 
 <section id="start" class="section">
   <div class="section-h"><h2>Get started</h2><p>Python 3.10 or later and a Rust toolchain. That's the whole list (git and cargo build cobfront, the parser).</p></div>
   <div class="start-grid">
-    <div class="pane term"><div class="pane-h"><span class="dot"></span>translate, then compile</div><pre>$ git clone https://github.com/iladin/cobol2rust
+    <div class="pane term"><div class="pane-h"><span class="dot"></span>translate, then compile</div><pre>$ git clone https://github.com/cobolverse/cobol2rust
 $ cd cobol2rust
 $ tools/get-cobfront.sh       <span class="muted"># the COBOL parser (optional)</span>
 $ python cobol2rust.py examples/hello.cbl -o build/hello.rs
@@ -187,18 +187,18 @@ $ python tools/build_site.py     <span class="muted"># this site, into build/sit
   <div class="section-h"><h2>Part of a COBOL toolbox</h2>
     <p>cobol2rust is tested by, and tests, its neighbours.</p></div>
   <div class="family">
-    <a href="https://github.com/iladin/crustsmith"><b>crustsmith</b><span>Random COBOL programs for differential fuzzing. <code>--compat cobol2rust</code> emits only what this compiler accepts.</span></a>
-    <a href="https://github.com/iladin/cobsmith"><b>cobsmith</b><span>The Python generator behind cobol2rust's 1,600-seed fuzz gauntlet against GnuCOBOL.</span></a>
-    <a href="https://github.com/iladin/ferrobol"><b>ferrobol</b><span>A COBOL compiler written in Rust.</span></a>
-    <a href="https://github.com/iladin/cobolc"><b>cobolc</b><span>The other direction: a C compiler written in COBOL. It runs DOOM.</span></a>
-    <a href="https://github.com/iladin/couple-relay"><b>couple-relay</b><span>A COBOL MCP server built on gcobol.</span></a>
+    <a href="https://github.com/cobolverse/crustsmith"><b>crustsmith</b><span>Random COBOL programs for differential fuzzing. <code>--compat cobol2rust</code> emits only what this compiler accepts.</span></a>
+    <a href="https://github.com/cobolverse/cobsmith"><b>cobsmith</b><span>The Python generator behind cobol2rust's 1,600-seed fuzz gauntlet against GnuCOBOL.</span></a>
+    <a href="https://github.com/cobolverse/ferrobol"><b>ferrobol</b><span>A COBOL compiler written in Rust.</span></a>
+    <a href="https://github.com/cobolverse/cobolc"><b>cobolc</b><span>The other direction: a C compiler written in COBOL. It runs DOOM.</span></a>
+    <a href="https://github.com/cobolverse/couple-relay"><b>couple-relay</b><span>A COBOL MCP server built on gcobol.</span></a>
     <a href="https://iladin.github.io/Awesome-COBOL/"><b>Awesome COBOL</b><span>A curated list of COBOL compilers, tools and learning material.</span></a>
   </div>
 </section>
 </main>
 
 <footer>
-  <p>Built by <code>tools/build_site.py</code> from commit <a id="f-commit" href="https://github.com/iladin/cobol2rust">–</a>
+  <p>Built by <code>tools/build_site.py</code> from commit <a id="f-commit" href="https://github.com/cobolverse/cobol2rust">–</a>
     on <span id="f-date">–</span> with <span id="f-tools">–</span>.</p>
   <p class="muted">cobol2rust compiles a useful subset of COBOL 85. It is not a mainframe: no CICS, no DB2, no dynamic CALL (yet).</p>
 </footer>

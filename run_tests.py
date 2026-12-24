@@ -11,9 +11,16 @@ expected/<name>.rc, if present, holds the exit status the run must end with.
 examples/machine/*.cbl go through the machine backend (--backend machine),
 which needs cobfront; their goldens in expected/machine/ are GnuCOBOL's own
 output (cobc -x), not output this compiler once produced. They are skipped
-when no cobfront executable can be found.
+when no cobfront executable can be found. One whose first line says
+"backend: auto" is compiled without --backend: cobol2rust must choose the
+machine backend itself (nested programs, LINKAGE SECTION).
+
+A machine example may ship a companion data file examples/machine/<name>.dat:
+it is copied into a fresh working directory and the program runs there (the
+machine backend only reads files, so the data has to pre-exist).
 """
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -60,15 +67,34 @@ def run_one(name, regen=False):
     os.makedirs(os.path.dirname(rs), exist_ok=True)
     cmd = [sys.executable, os.path.join(ROOT, "cobol2rust.py"), cbl, "-o", rs]
     if machine:
-        cmd += ["--backend", "machine"]
+        with open(cbl) as f:
+            auto = "backend: auto" in f.readline()
+        # a first line naming "backend: auto" leaves the choice to
+        # cobol2rust, whatever COBOL2RUST_PARSER says: it must pick machine
+        cmd += ["--parser", "auto"] if auto else ["--backend", "machine"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         return "FAIL", f"compile: {r.stdout.strip()} {r.stderr.strip()}"
+    if machine and "machine backend" not in r.stdout:
+        return "FAIL", f"compile: not the machine backend: {r.stdout.strip()}"
     r = subprocess.run(rustc() + ["-O", rs, "-o", exe],
                        capture_output=True, text=True)
     if r.returncode != 0:
         return "FAIL", f"rustc: {r.stderr.strip()[:500]}"
-    r = subprocess.run([exe], capture_output=True, text=True, timeout=10)
+    # a companion <name>.dat seeds the working directory (machine backend:
+    # READ-only programs need their data file to pre-exist)
+    dat = os.path.join(EX, name + ".dat")
+    cwd = None
+    if machine and os.path.exists(dat):
+        cwd = tempfile.mkdtemp(prefix="cobol2rust_")
+        with open(dat, "rb") as fi, open(os.path.join(cwd, os.path.basename(dat)), "wb") as fo:
+            shutil.copyfileobj(fi, fo)
+    try:
+        r = subprocess.run([exe], capture_output=True, text=True, timeout=10,
+                           cwd=cwd)
+    finally:
+        if cwd:
+            shutil.rmtree(cwd, ignore_errors=True)
     out = r.stdout
     if regen and not machine:   # machine goldens come from cobc, not from us
         os.makedirs(EXP, exist_ok=True)

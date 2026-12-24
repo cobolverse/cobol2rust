@@ -4,7 +4,7 @@ A self-contained **COBOL → Rust compiler** in a single Python file (3.10+,
 zero third-party dependencies). Compiles a useful subset of COBOL 85 to a
 Rust program, which you then compile to a native binary with `rustc`.
 
-**Website and in-browser playground: <https://iladin.github.io/cobol2rust/>**
+**Website and in-browser playground: <https://cobolverse.github.io/cobol2rust/>**
 (paste COBOL, get Rust; the compiler runs in your browser on Pyodide).
 
 ```console
@@ -33,9 +33,10 @@ $ python cobol2rust.py prog.cbl --run --rustc "rustup run stable rustc"   # cust
 | `--run` | after emitting, compile with rustc and run the program |
 | `--rustc CMD` | rustc command line for `--run` (default `$COBOL2RUST_RUSTC` or `rustc`; whitespace-split, so wrapper commands work) |
 | `--parser auto\|cobfront\|legacy` | front end (default `$COBOL2RUST_PARSER` or `auto`: cobfront when it is installed, else the built-in parser) |
-| `--backend auto\|classic\|machine` | code generator (default `$COBOL2RUST_BACKEND` or `auto`: machine when there are several source files, several programs, or `--entry`; classic otherwise) |
+| `--backend auto\|classic\|machine` | code generator (default `$COBOL2RUST_BACKEND` or `auto`: machine when there are several source files, several programs (nested ones too), a LINKAGE SECTION or PROCEDURE DIVISION USING, or `--entry`; classic otherwise) |
 | `--entry NAME` | machine backend: the program (or `AS` name) the run starts in |
 | `-I DIR` | another directory to search for COPY members (repeatable) |
+| `--static-call` | machine backend: a `CALL "name"` that names no COBOL program in the run unit calls the C function `name`, as `cobc -fstatic-call` does (also `*> cobc: -fstatic-call` on a file's first line) |
 | `--trace` | classic backend: the program records its run for [cobrewind](https://github.com/iladin/cobrewind), the time-travel debugger, when `COBREWIND_TRACE` names a file; also writes `<output>.rewind.json` |
 | `--version` | print version |
 
@@ -47,7 +48,7 @@ array laid out the way GnuCOBOL lays it out (DISPLAY, COMP-3, big-endian
 BINARY, native COMP-5, EXTERNAL records, LOCAL-STORAGE frames on a stack),
 so programs that pass records BY REFERENCE and REDEFINE them freely behave
 as they do under `cobc`. It needs cobfront. It exists to run what
-[cobolc](https://github.com/iladin/cobolc) emits for C programs:
+[cobolc](https://github.com/cobolverse/cobolc) emits for C programs:
 
 ```console
 $ c2cob -S hello.c -o hello.cob
@@ -57,11 +58,14 @@ $ rustc -O hello.rs && ./hello
 ```
 
 ROADMAP.md (M15) lists what it does not do yet; for one program that uses
-files, SORT or UNSTRING, the classic backend is still the default.
+files, SORT or UNSTRING, the classic backend is still the default. A source
+with nested programs, or a subprogram that takes parameters (LINKAGE SECTION,
+PROCEDURE DIVISION USING), gets the machine backend without `--backend`: the
+classic backend builds one main program only.
 
 ### Front end: cobfront
 
-cobol2rust reads COBOL with [cobfront](https://github.com/iladin/cobfront),
+cobol2rust reads COBOL with [cobfront](https://github.com/cobolverse/cobfront),
 the COBOL parser it shares with ferrobol and crustsmith (source formats,
 `COPY ... REPLACING`, `REPLACE`, the whole grammar), checked token for token
 against `cobc -E`. cobol2rust.py runs `cobfront parse --ext cobol2rust` and
@@ -128,7 +132,7 @@ $ head -3 build/payroll.trace
 
 - CICS/DB2/SQL embedded, REPORT WRITER, `MERGE` and file-based
   `SORT ... USING/GIVING` (in-memory `SORT` of flat tables is supported)
-- dynamic `CALL`, interprogram communication, `CALL "C"` passthrough
+- dynamic `CALL`; `CALL` of a C function only in the machine backend with `--static-call`
 - ANSI-74 vs ANSI-85 dialect switching, threads, free-format source
 - stored edit pictures on `MOVE` (editing is DISPLAY-time only)
 

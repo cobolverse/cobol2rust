@@ -86,6 +86,7 @@ STMT_KEYWORDS = {
 
 TOKRE = re.compile(r"""
     (?P<str>\"[^\"]*\")
+  | (?P<hex>[Xx]\"[0-9A-Fa-f]*\")
   | (?P<num>\d+(?:\.\d+)?)
   | (?P<word>[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9][A-Za-z0-9]*)*)
   | (?P<op>>=|<=|<>|!=|[=<>+\-*/(),;.$:])
@@ -185,6 +186,16 @@ def lex(src):
                 continue
             if kind == "str":
                 toks.append(("str", v[1:-1], lineno))
+            elif kind == "hex":
+                # X"2D" is the character 0x2D, not the text "2D"
+                # (cobol2rust#39); decoding here lets every literal
+                # context -- VALUE, VALUE ALL, DISPLAY -- accept it.
+                digits = v[2:-1]
+                if len(digits) % 2:
+                    raise CobolError(f"line {lineno}: hex literal {v} has "
+                                     "an odd number of digits")
+                toks.append(("str", bytes.fromhex(digits).decode("latin-1"),
+                             lineno))
             elif kind == "num":
                 toks.append(("num", v, lineno))
             elif kind == "word":
@@ -918,6 +929,32 @@ class Parser:
                     raise CobolError(f"line {t[2]}: ALL needs a non-empty "
                                      "literal")
                 return {"k": "str", "v": v, "dec": 0, "fig": True}
+            if w == "FUNCTION":
+                # cobol2rust#36: FUNCTION name(args) inside an expression.
+                # The classic backend implements MOD (CodeGen.func); any
+                # other name is refused there with its own message.
+                self.next()
+                t2 = self.next()
+                if t2[0] != "word":
+                    raise CobolError(f"line {t[2]}: FUNCTION expects a "
+                                     "function name")
+                fname = t2[1].upper()
+                if not self.at_op("("):
+                    raise CobolError(f"line {t[2]}: FUNCTION {fname} "
+                                     "expects (")
+                self.next()
+                args = []
+                if not self.at_op(")"):
+                    args.append(self.parse_expr())
+                    while self.at_op(","):
+                        self.next()
+                        args.append(self.parse_expr())
+                    if not self.at_op(")"):
+                        raise CobolError(f"line {t[2]}: unbalanced ( in "
+                                         f"FUNCTION {fname}")
+                self.next()
+                return {"k": "func", "name": fname, "args": args, "dec": 0,
+                        "line": t[2]}
             if w in STMT_KEYWORDS:
                 raise CobolError(f"line {t[2]}: {w!r} used where an operand was expected")
             self.next()
@@ -2133,7 +2170,7 @@ class Parser:
 # cobfront front end
 # --------------------------------------------------------------------------
 #
-# cobfront (https://github.com/iladin/cobfront) is the COBOL parser shared
+# cobfront (https://github.com/cobolverse/cobfront) is the COBOL parser shared
 # with ferrobol and crustsmith: source formats, COPY/REPLACE and a parser,
 # in Rust. `cobfront parse --compact --ext cobol2rust FILE` prints the AST as
 # JSON, with cobol2rust's own syntax switched on (`--`/`!=`, WHEN a ALSO b,
@@ -2478,6 +2515,12 @@ class CobfrontParser:
             return self._num(lit["value"])
         if kind == "Alphanumeric":
             return {"k": "str", "v": lit["value"], "dec": 0}
+        if kind == "Hex":
+            # cobol2rust#39: X"2D" is the character 0x2D ('-'), not the
+            # text "2D" -- decode the hex digits to the bytes they name
+            return {"k": "str",
+                    "v": bytes.fromhex(lit["value"]).decode("latin-1"),
+                    "dec": 0}
         raise self.err(line, f"literal {lit['text']} is not supported")
 
     _FIG = {"Zero": None, "Space": " ", "HighValue": "\xff",
@@ -2498,10 +2541,15 @@ class CobfrontParser:
         if t == "Figurative":
             return self._fig(v["fig"], line)
         if t == "AllLiteral":
-            if not v["lit"]["value"]:
+            lit = v["lit"]
+            if not lit["value"]:
                 raise self.err(line, "ALL needs a non-empty literal")
-            return {"k": "str", "v": v["lit"]["value"], "dec": 0,
-                    "fig": True}
+            # cobol2rust#39: ALL X"2D" repeats the dash, not "2D" --
+            # decode hex literals the way the machine backend's
+            # m_lit_bytes already does
+            s = (bytes.fromhex(lit["value"]).decode("latin-1")
+                 if lit.get("kind") == "Hex" else lit["value"])
+            return {"k": "str", "v": s, "dec": 0, "fig": True}
         raise self.err(line, f"unsupported VALUE {t}")
 
     def _ident(self, idn):
@@ -2545,8 +2593,19 @@ class CobfrontParser:
         if t == "AllLiteral":
             return self._value(op, line)
         if t == "Function":
-            raise self.err(line, f"FUNCTION {op['call']['name']} is not "
-                           "supported")
+            # cobol2rust#36: cobfront reports intrinsic calls as Function;
+            # pass them through as func nodes and let CodeGen.func decide
+            # which ones the classic backend implements.
+            call = op["call"]
+            if call.get("refmod"):
+                raise self.err(line, "reference-modified FUNCTION is not "
+                               "supported")
+            if call.get("modifier"):
+                raise self.err(line, "FUNCTION modifiers are not supported")
+            return {"k": "func", "name": call["name"].upper(),
+                    "args": [self._expr(a, line)
+                             for a in call.get("args") or []],
+                    "dec": 0, "line": line}
         raise self.err(line, f"{t} is not supported")
 
     def _expr(self, e, line):
@@ -3907,6 +3966,8 @@ class CodeGen:
                     rc = f"({rc} as f64)"
                 return f"({lc} / {rc})", "f64"
             return f"({lc} {node['op']} {rc})", "i64"
+        if k == "func":
+            return self.func(node)
         if k == "cmp":
             lc, lt = self.expr(node["l"])
             rc, rt = self.expr(node["r"])
@@ -3917,6 +3978,40 @@ class CodeGen:
         if k == "cond":
             return self.cond(node), "bool"
         raise CobolError(f"cannot compile expression node {k!r}")
+
+    def func(self, node):
+        """FUNCTION calls (cobol2rust#36).  The classic backend implements
+        MOD; GnuCOBOL 3.2's MOD takes the sign of the divisor (floor
+        modulo, like Python's %) and gives 0 for a zero divisor -- the
+        machine runtime's fmod/qfmod agree, so both backends match cobc.
+        Anything else names itself and points at --backend machine."""
+        name = node["name"].upper()
+        line = node.get("line", "?")
+        if name != "MOD":
+            raise CobolError(f"line {line}: FUNCTION {name} is not supported "
+                             "by the classic backend "
+                             "(--backend machine supports more functions)")
+        args = node.get("args") or []
+        if len(args) != 2:
+            raise CobolError(f"line {line}: FUNCTION MOD takes two "
+                             "arguments")
+        lc, lt = self.expr(args[0])
+        rc, rt = self.expr(args[1])
+        if "f64" in (lt, rt):
+            if lt == "i64":
+                lc = f"({lc} as f64)"
+            if rt == "i64":
+                rc = f"({rc} as f64)"
+            zero = "0.0"
+            cont = "r != 0.0 && ((r < 0.0) != (b < 0.0))"
+            ty = "f64"
+        else:
+            zero = "0"
+            cont = "r != 0 && ((r < 0) != (b < 0))"
+            ty = "i64"
+        code = (f"{{ let b = {rc}; if b == {zero} {{ {zero} }} else "
+                f"{{ let r = ({lc}) % b; if {cont} {{ r + b }} else {{ r }} }} }}")
+        return code, ty
 
     def cond(self, c):
         parts = []
@@ -6260,8 +6355,11 @@ def m_classify(it, inherited_usage):
             it.digits = m_edit_int_digits(it.pic)
             it.scale = m_edit_frac_digits(it.pic)
     elif ut == 'Pointer':
-        # POINTER / PROGRAM-POINTER: 8 bytes, all zero for NULL; see
-        # MGen.ptr_code for what a non-NULL value holds
+        # 8 bytes of native pointer, as cobc lays it out. So far it only
+        # takes a C function's result (CALL ... RETURNING, --static-call)
+        # and is read through a REDEFINES. POINTER and PROGRAM-POINTER values
+        # use the same 8-byte representation, including NULL and pointer
+        # dispatch code.
         it.kind = 'ptr'
         it.size = 8
     else:
@@ -6397,7 +6495,7 @@ def m_default_bytes(it):
     if it.kind in ('x', 'edit'):
         return b' ' * it.size
     if it.kind == 'ptr':
-        return b'\x00' * it.size
+        return bytes(it.size)          # NULL
     return m_enc_num(it, 0)
 
 
@@ -6451,6 +6549,8 @@ class Machine:
         self.inits = []            # (base, bytes) for static init
         self.files = []            # global file slots
         self.entry = entry
+        self.static_call = False   # --static-call: CALL of a C function
+        self.cfuncs = {}           # extern name -> {(arity, ret)}
         progs = []
 
         def collect(plist):
@@ -6513,6 +6613,19 @@ class Machine:
         global M_OPTS
         M_OPTS = pr.p.get('_opts') or {}
         d = pr.p['data']
+        # level-78 / CONSTANT entries take no storage: their uses in the
+        # PROCEDURE DIVISION become the literal
+        consts = {}
+        for sec in ('working_storage', 'local_storage', 'linkage'):
+            keep = []
+            for e in d.get(sec) or []:
+                if e.get('constant') is not None:
+                    consts[(e.get('name') or '').upper()] = e['constant']
+                else:
+                    keep.append(e)
+            d[sec] = keep
+        if consts:
+            pr.p['procedure'] = m_subst_consts(pr.p['procedure'], consts)
         out = []
         # WORKING-STORAGE
         ws = m_build_items(d.get('working_storage') or [], None, None, out)
@@ -6661,7 +6774,7 @@ def m_calls_in(o):
 
 M_NUM_FUNCS = {'MOD', 'REM', 'INTEGER', 'INTEGER-PART', 'ORD', 'MIN', 'MAX',
              'ABS', 'SIGN', 'LENGTH', 'BYTE-LENGTH', 'ORD-MIN', 'ORD-MAX',
-             'RANDOM', 'FACTORIAL', 'SUM'}
+             'RANDOM', 'FACTORIAL', 'SUM', 'STORED-CHAR-LENGTH'}
 M_ALNUM_FUNCS = {'CHAR', 'CONCATENATE', 'REVERSE', 'UPPER-CASE', 'LOWER-CASE',
                'TRIM'}
 
@@ -6675,6 +6788,22 @@ class MRef:
 
     def numeric(self):
         return self.item.numeric() and not self.refmod
+
+
+def m_subst_consts(x, consts):
+    """A copy of an AST with every plain reference to a constant (level 78,
+    CONSTANT) replaced by the constant's value."""
+    if isinstance(x, list):
+        return [m_subst_consts(v, consts) for v in x]
+    if not isinstance(x, dict):
+        return x
+    if x.get('type') == 'Ident':
+        idn = x.get('ident') or {}
+        nm = (idn.get('name') or '').upper()
+        if (nm in consts and not idn.get('subscripts') and not idn.get('refmod')
+                and not idn.get('qualifiers')):
+            return m_subst_consts(consts[nm], consts)
+    return {k: m_subst_consts(v, consts) for k, v in x.items()}
 
 
 def m_unwrap(e):
@@ -6927,6 +7056,11 @@ class MGen:
                 return '%di128' % len(x), 'i'
             if k == 'vec':
                 return '(%s.len() as i128)' % x, 'i'
+        if name == 'STORED-CHAR-LENGTH':
+            # GnuCOBOL: the length without trailing spaces
+            k, x = self.alnum(args[0])
+            return ('((%s).iter().rposition(|&c| c != b\' \').map_or(0, |i| i + 1) as i128)'
+                    % self.bytes_code(k, x)), 'i'
         mdie('FUNCTION %s is not supported yet' % name)
 
     def first_byte(self, k, x):
@@ -7073,6 +7207,17 @@ class MGen:
         elif name in ('UPPER-CASE', 'LOWER-CASE'):
             k, x = self.alnum(args[0])
             code = '(%s).to_ascii_%s()' % (self.bytes_code(k, x), 'uppercase' if name == 'UPPER-CASE' else 'lowercase')
+        elif name == 'TRIM':
+            # spaces off both ends, or only LEADING / TRAILING ones; all
+            # spaces trim to nothing (GnuCOBOL 3.2)
+            k, x = self.alnum(args[0])
+            mod = (call.get('modifier') or '').upper()
+            lo = ('0' if mod == 'TRAILING' else
+                  "b.iter().position(|&c| c != b' ').unwrap_or(b.len())")
+            hi = ('b.len()' if mod == 'LEADING' else
+                  "b.iter().rposition(|&c| c != b' ').map_or(s, |i| (i + 1).max(s))")
+            code = ('{ let b: Vec<u8> = (%s).to_vec(); let s = %s; let e = %s; b[s..e].to_vec() }'
+                    % (self.bytes_code(k, x), lo, hi))
         else:
             mdie('FUNCTION %s is not supported yet' % name)
         rm = call.get('refmod')
@@ -7176,7 +7321,9 @@ class MGen:
         return t['ident'] if 'ident' in t and isinstance(t['ident'], dict) else t
 
     def move_to(self, src, dident):
-        d = self.ref(dident)
+        self.move_ref(src, self.ref(dident))
+
+    def move_ref(self, src, d):
         su = m_unwrap(src)
         st = su.get('type')
         if d.item.kind == 'edit' and not d.refmod and (self.is_num(su) or st == 'Figurative' and su['fig'] == 'Zero'):
@@ -7796,6 +7943,81 @@ class MGen:
         if not s.get('no_advancing'):
             self.emit('m.wrv(%s, b"\\n");' % err)
 
+    def s_Initialize(self, s):
+        """INITIALIZE: every elementary item under each target (FILLER only
+        WITH FILLER, not under a REDEFINES, not USAGE INDEX), in every
+        occurrence: numeric and numeric-edited to ZERO, the rest to SPACES,
+        or only the REPLACING categories to their values."""
+        if s.get('to_value') or s.get('to_default'):
+            mdie('INITIALIZE ... TO VALUE / DEFAULT is not supported yet')
+        reps = {}
+        for rp in s.get('replacing') or []:
+            reps[rp['category'].upper().replace('_', '-')] = rp['value']
+        filler = s.get('with_filler')
+        for t in s['targets']:
+            tu = m_unwrap(t)
+            ident = tu['ident'] if tu.get('type') == 'Ident' else tu
+            r = self.ref(ident)
+            if r.refmod:
+                mdie('INITIALIZE of a reference-modified item')
+            top = r.item
+            leaves = []
+
+            def walk(it, top=top):
+                if it is not top:
+                    if it.redefines:
+                        return
+                    if not filler and (it.name or 'FILLER').upper() == 'FILLER':
+                        return
+                if it.kind == 'grp':
+                    for c in it.children:
+                        walk(c)
+                elif it.kind != 'idx':
+                    leaves.append(it)
+            walk(top)
+            self.emit('{ let ib = %s;' % r.addr)
+            self.ind += 1
+            for e in leaves:
+                pic = e.e.get('picture') or {}
+                cat = pic.get('category') or ''
+                if e.numeric():
+                    cat, dflt = 'NUMERIC', 'Zero'
+                elif e.kind == 'edit' and cat == 'NumericEdited':
+                    cat, dflt = 'NUMERIC-EDITED', 'Zero'
+                elif e.kind == 'edit':
+                    cat, dflt = 'ALPHANUMERIC-EDITED', 'Space'
+                elif cat == 'Alphabetic':
+                    cat, dflt = 'ALPHABETIC', 'Space'
+                elif cat == 'National':
+                    cat, dflt = 'NATIONAL', 'Space'
+                else:
+                    cat, dflt = 'ALPHANUMERIC', 'Space'
+                if reps:
+                    if cat not in reps:
+                        continue
+                    src = reps[cat]
+                else:
+                    src = {'type': 'Figurative', 'fig': dflt}
+                # the OCCURS between the target and this item, outermost first
+                occ = []
+                a = e
+                while a is not None and a is not top:
+                    if a.occurs:
+                        occ.append((a.occurs, a.dims[-1]))
+                    a = a.parent
+                occ.reverse()
+                addr = 'ib + %d' % (e.off - top.off)
+                for k, (n, stride) in enumerate(occ):
+                    self.emit('for i%d in 0..%dusize {' % (k, n))
+                    self.ind += 1
+                    addr += ' + i%d * %d' % (k, stride)
+                self.move_ref(src, MRef(e, '(%s)' % addr, str(e.size), False))
+                for _ in occ:
+                    self.ind -= 1
+                    self.emit('}')
+            self.ind -= 1
+            self.emit('}')
+
     def s_Set(self, s):
         act = s['action']
         at = act['type']
@@ -7889,7 +8111,9 @@ class MGen:
             if h.get('kind') in ('Exception', 'Overflow') and not h.get('not'):
                 exc = m_block(h['body'])
         if tgt is None:
-            if exc is not None:
+            if self.m.static_call or (self.pr.p.get('_opts') or {}).get('static_call'):
+                self.c_call(name, using, s)
+            elif exc is not None:
                 self.stmts(exc)
             else:
                 self.emit('nomod(m, %s);' % m_rbytes(name.encode()))
@@ -7966,6 +8190,66 @@ class MGen:
             mdie('%s: %s is not a POINTER' % (what, r.item.name))
         return r
 
+    def c_call(self, name, using, s):
+        """--static-call: CALL "name" of a program not in the run unit is a
+        call of the C function `name`, as with cobc -fstatic-call. BY
+        REFERENCE passes the item's address, BY CONTENT the address of a
+        copy, BY VALUE the number itself; RETURNING (or RETURN-CODE)
+        takes the function's int, or its pointer when the target is a
+        POINTER (8 bytes)."""
+        self.emit('{')
+        self.ind += 1
+        mark = False
+        args = []
+        for k, u in enumerate(using):
+            mode = u.get('mode') or 'Reference'
+            v = m_unwrap(u['value'])
+            if mode == 'Value':
+                if v.get('type') == 'Ident':
+                    r = self.ref(v['ident'])
+                    if r.refmod or not r.item.numeric():
+                        mdie('CALL %s: BY VALUE of the non-numeric %s' % (name, r.item.name))
+                    args.append('(%s) as i64' % self.rd(r))
+                else:
+                    args.append('(%s) as i64' % self.ival(v))
+                continue
+            if v.get('type') == 'Ident':
+                r = self.ref(v['ident'])
+                if mode == 'Reference':
+                    self.emit('let o%d = %s;' % (k, r.addr))
+                else:
+                    if not mark:
+                        self.emit('let mark = m.mem.len();')
+                        mark = True
+                    self.emit('let o%d = { let v = m.mem[%s..%s + %s].to_vec(); m.push(&v) };' % (k, r.addr, r.addr, r.len))
+            else:
+                ka, xa = self.alnum(v)
+                if ka in ('fig', 'all'):
+                    mdie('CALL %s: figurative argument' % name)
+                if not mark:
+                    self.emit('let mark = m.mem.len();')
+                    mark = True
+                self.emit('let o%d = { let v = (%s).to_vec(); m.push(&v) };' % (k, self.bytes_code(ka, xa)))
+            args.append('m.mem.as_mut_ptr().wrapping_add(o%d) as i64' % k)
+        tgt = None
+        if s.get('returning'):
+            tgt = self.ref(self.target_ident(s['returning']))
+        else:
+            tgt = self.ref({'name': 'RETURN-CODE', 'qualifiers': [], 'subscripts': [], 'refmod': None})
+        ret = 'p' if tgt.item.kind == 'ptr' or (s.get('returning') and tgt.item.size == 8) else 'i'
+        self.m.cfuncs.setdefault(name, set()).add((len(args), ret))
+        self.emit('let r = unsafe { %s(%s) } as i128;' % (m_cfn(name, len(args), ret), ', '.join(args)))
+        if mark:
+            self.emit('m.mem.truncate(mark);')
+        if tgt.item.numeric():
+            self.emit('{ let v = %s; %s }' % (self.rawval(tgt, 'r', 'i', False), self.wr(tgt, 'v')))
+        elif tgt.item.size == 8:
+            self.emit('{ let d = %s; m.mem[d..d + 8].copy_from_slice(&(r as i64).to_le_bytes()); }' % tgt.addr)
+        else:
+            mdie('CALL %s: RETURNING %s' % (name, tgt.item.name))
+        self.ind -= 1
+        self.emit('}')
+
     def arg_addr(self, v):
         v = m_unwrap(v)
         if v.get('type') != 'Ident':
@@ -8008,11 +8292,19 @@ class MGen:
                 else:
                     nm = asg[0] if asg else f
                     r = None
-                    for it in self.pr.sym.get(nm.upper(), []):
-                        r = self.ref({'name': nm, 'qualifiers': [], 'refmod': None, 'subscripts': []})
-                        break
-                    path = ('&m.mem[%s..%s + %s].to_vec()' % (r.addr, r.addr, r.len)) if r else m_rbytes(nm.encode()) + '.to_vec()'
-                self.emit('{ let p = %s; let ok = m.fopen(%d, &p); ' % (path, fi['slot']) + '}')
+                    if len(nm) >= 2 and nm[0] == nm[-1] and nm[0] in ('"', "'"):
+                        # a quoted ASSIGN TO "literal" names the file
+                        # directly (cobol2rust#33 on the machine backend,
+                        # noted in #37): cobfront keeps the quotes in the
+                        # string, and GnuCOBOL gives the literal precedence
+                        path = m_rbytes(nm[1:-1].encode()) + '.to_vec()'
+                    else:
+                        for it in self.pr.sym.get(nm.upper(), []):
+                            r = self.ref({'name': nm, 'qualifiers': [], 'refmod': None, 'subscripts': []})
+                            break
+                        path = ('&m.mem[%s..%s + %s].to_vec()' % (r.addr, r.addr, r.len)) if r else m_rbytes(nm.encode()) + '.to_vec()'
+                line = 'true' if fc.get('organization') == 'LineSequential' else 'false'
+                self.emit('{ let p = %s; let ok = m.fopen(%d, &p, %s); ' % (path, fi['slot'], line) + '}')
                 self.out[-1] = self.out[-1][:-1]
                 self.ind += 1
                 self.status_store_code(f, 'if ok { b"00" } else { b"35" }')
@@ -8038,9 +8330,12 @@ class MGen:
         if s.get('into'):
             mdie('READ INTO is not supported yet')
         on, off = self.handlers(s, 'AtEnd')
-        self.emit('if m.fread(%d, %d, %d) {' % (fi['slot'], fi['base'], fi['size']))
+        # 06 (LINE SEQUENTIAL: more chunks of the line follow) is a
+        # successful read, not AT END (cobol2rust#37)
+        self.emit('let __fst = m.fread(%d, %d, %d);' % (fi['slot'], fi['base'], fi['size']))
+        self.emit('if __fst != -1 {')
         self.ind += 1
-        self.status_store_code(f, 'b"00"')
+        self.status_store_code(f, 'if __fst == 6 { b"06" } else { b"00" }')
         self.stmts(off or [])
         self.ind -= 1
         self.emit('} else {')
@@ -8165,8 +8460,9 @@ def m_init_code(inits):
     return out
 
 
-def machine_generate(doc, entry=None, stack_mb=2048):
+def machine_generate(doc, entry=None, stack_mb=2048, static_call=False):
     mach = Machine(doc, entry)
+    mach.static_call = static_call
     progs = mach.reachable()
     mach.lay_all(progs)
     parts = [MACHINE_RUNTIME.replace('@RC@', str(mach.rc_addr))]
@@ -8180,23 +8476,66 @@ def machine_generate(doc, entry=None, stack_mb=2048):
         parts += g.program()
     if mach.ptr_calls:
         parts += mach.call_ptr_fn(progs)
+    parts += m_extern_block(mach.cfuncs)
     parts.append(MACHINE_MAIN.replace('@ENTRY@', mach.entry_prog.fn).replace('@STACK@', str(stack_mb)))
     return '\n'.join(parts) + '\n'
 
 
+def m_cfn(name, arity, ret):
+    """The Rust name of one C function at one arity and return kind."""
+    safe = ''.join(ch if ch.isalnum() else '_' for ch in name)
+    return 'cfn_%s_%d%s' % (safe, arity, ret)
+
+
+def m_extern_block(cfuncs):
+    """--static-call: one extern declaration per C function, arity and
+    return kind. Every argument is a 64-bit integer (a value, or an address
+    in COBOL memory), as cobc -fstatic-call passes them on x86-64 and
+    aarch64; the result is C's int, or a pointer for RETURNING POINTER."""
+    if not cfuncs:
+        return []
+    out = ['extern "C" {']
+    for name in sorted(cfuncs):
+        for arity, ret in sorted(cfuncs[name]):
+            params = ', '.join('a%d: i64' % k for k in range(arity))
+            out.append('    #[link_name = %s] fn %s(%s) -> %s;' % (
+                json_str(name), m_cfn(name, arity, ret), params,
+                'i64' if ret == 'p' else 'i32'))
+    out.append('}')
+    return out
+
+
+def json_str(x):
+    import json
+    return json.dumps(x)
+
+
 MACHINE_MAIN = r'''
 fn main() {
-    let child = std::thread::Builder::new()
-        .stack_size(@STACK@ << 20)
-        .spawn(|| {
-            let mut m = M::new(STATIC, NFILES);
-            init(&mut m);
-            @ENTRY@(&mut m, &[]);
-            m.stop();
-        })
-        .unwrap();
-    let _ = child.join();
-    std::process::exit(1);
+    // The big-stack thread is for native targets, where deep COBOL call
+    // chains need room.  wasm32-wasip1 has no threads (cobol2rust#38), so
+    // there the program runs directly on the main stack.
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let child = std::thread::Builder::new()
+            .stack_size(@STACK@ << 20)
+            .spawn(|| {
+                let mut m = M::new(STATIC, NFILES);
+                init(&mut m);
+                @ENTRY@(&mut m, &[]);
+                m.stop();
+            })
+            .unwrap();
+        let _ = child.join();
+        std::process::exit(1);
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let mut m = M::new(STATIC, NFILES);
+        init(&mut m);
+        @ENTRY@(&mut m, &[]);
+        m.stop();
+    }
 }
 '''
 
@@ -8204,7 +8543,7 @@ MACHINE_RUNTIME = r'''// Generated by cobol2rust (machine backend). Do not edit.
 #![allow(unused_mut, unused_variables, unused_labels, unreachable_code, non_snake_case,
          dead_code, unused_assignments, unused_parens, unused_braces, unreachable_patterns,
          clippy::all)]
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 #[allow(unused_imports)]
 use std::convert::TryInto;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -8239,6 +8578,11 @@ pub struct M {
     mem: Vec<u8>,
     out: std::io::BufWriter<std::io::Stdout>,
     files: Vec<Option<std::io::BufReader<std::fs::File>>>,
+    // LINE SEQUENTIAL (cobol2rust#37): the bytes of the current line not
+    // yet served, one buffer per file slot.  None = not a line file (or
+    // closed); Some(v) = a line file with v bytes pending (empty right
+    // after an empty line, before the next read fills it).
+    lbuf: Vec<Option<Vec<u8>>>,
     depth: usize,
 }
 
@@ -8246,7 +8590,9 @@ impl M {
     fn new(n: usize, nf: usize) -> M {
         let mut files = Vec::new();
         for _ in 0..nf { files.push(None); }
-        M { mem: vec![0u8; n], out: std::io::BufWriter::with_capacity(1 << 16, std::io::stdout()), files, depth: 0 }
+        let mut lbuf = Vec::new();
+        for _ in 0..nf { lbuf.push(None); }
+        M { mem: vec![0u8; n], out: std::io::BufWriter::with_capacity(1 << 16, std::io::stdout()), files, lbuf, depth: 0 }
     }
     fn stop(&mut self) -> ! {
         let _ = self.out.flush();
@@ -8275,27 +8621,62 @@ impl M {
             let _ = self.out.write_all(b);
         }
     }
-    fn fopen(&mut self, slot: usize, path: &[u8]) -> bool {
+    fn fopen(&mut self, slot: usize, path: &[u8], line: bool) -> bool {
         let p = String::from_utf8_lossy(path).trim_end_matches(|c| c == ' ' || c == '\0').to_string();
         match std::fs::File::open(&p) {
-            Ok(f) => { self.files[slot] = Some(std::io::BufReader::new(f)); true }
+            Ok(f) => {
+                self.files[slot] = Some(std::io::BufReader::new(f));
+                self.lbuf[slot] = if line { Some(Vec::new()) } else { None };
+                true
+            }
             Err(_) => false,
         }
     }
-    fn fclose(&mut self, slot: usize) { self.files[slot] = None; }
-    fn fread(&mut self, slot: usize, a: usize, n: usize) -> bool {
-        let M { mem, files, .. } = self;
-        let f = match files[slot].as_mut() { Some(f) => f, None => return false };
-        let mut got = 0;
-        while got < n {
-            match f.read(&mut mem[a + got..a + n]) {
-                Ok(0) => break,
-                Ok(k) => got += k,
-                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+    fn fclose(&mut self, slot: usize) { self.files[slot] = None; self.lbuf[slot] = None; }
+    // Returns the record status: -1 at end of file, 0 for a whole record,
+    // or 6 while a LINE SEQUENTIAL line still has bytes left (GnuCOBOL
+    // reports 06 for every chunk of a line but the last, cobol2rust#37).
+    fn fread(&mut self, slot: usize, a: usize, n: usize) -> i32 {
+        let M { mem, files, lbuf, .. } = self;
+        let f = match files[slot].as_mut() { Some(f) => f, None => return -1 };
+        if let Some(buf) = &mut lbuf[slot] {
+            if buf.is_empty() {
+                // pull the next line (its \n is not part of the record)
+                let mut line = Vec::new();
+                loop {
+                    match f.read_until(b'\n', &mut line) {
+                        Ok(0) => return -1,
+                        Ok(_) => break,
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return -1,
+                    }
+                }
+                if line.last() == Some(&b'\n') { line.pop(); }
+                *buf = line;
             }
         }
-        got == n
+        let take = match lbuf[slot] {
+            Some(ref buf) => n.min(buf.len()),
+            None => {
+                let mut got = 0;
+                while got < n {
+                    match f.read(&mut mem[a + got..a + n]) {
+                        Ok(0) => break,
+                        Ok(k) => got += k,
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                if got < n { return -1; }
+                return 0;
+            }
+        };
+        if let Some(buf) = lbuf[slot].as_mut() {
+            mem[a..a + take].copy_from_slice(&buf[..take]);
+            buf.drain(..take);
+            mem[a + take..a + n].fill(b' ');
+        }
+        if lbuf[slot].as_ref().map_or(false, |b| !b.is_empty()) { 6 } else { 0 }
     }
 }
 
@@ -8639,12 +9020,13 @@ def compile_json(doc, program_name=None, trace=None):
     return _codegen(p, trace), p.program or program_name
 
 
-def compile_machine(paths, entry=None, include=(), stack_mb=1024):
+def compile_machine(paths, entry=None, include=(), stack_mb=1024,
+                    static_call=False):
     """The machine backend: one or more source files, any number of
     programs, linked into one Rust program that starts at `entry` (a
     PROGRAM-ID or its AS name; default: the first program). Needs cobfront.
-    A first line `*> cobc: -fsign=EBCDIC -fnotrunc -fbinary-size=2-4-8`
-    gives one file's programs those cobc dialect settings."""
+    A first line `*> cobc: -fsign=EBCDIC -fnotrunc -fbinary-size=2-4-8
+    -fstatic-call` gives one file's programs those cobc settings."""
     exe = find_cobfront()
     if exe is None:
         raise CobolError("the machine backend needs cobfront: install it on "
@@ -8668,7 +9050,8 @@ def compile_machine(paths, entry=None, include=(), stack_mb=1024):
             doc["programs"] += d.get("programs") or []
     if not doc or not doc.get("programs"):
         raise CobolError("no programs found")
-    rust = machine_generate(doc, entry=entry, stack_mb=stack_mb)
+    rust = machine_generate(doc, entry=entry, stack_mb=stack_mb,
+                            static_call=static_call)
     first = doc["programs"][0]
     return rust, entry or first.get("name")
 
@@ -8688,11 +9071,32 @@ def machine_file_options(path):
                 opts["notrunc"] = True
             elif fl.startswith("-fbinary-size="):
                 opts["binsize"] = fl.split("=", 1)[1]
+            elif fl == "-fstatic-call":
+                opts["static_call"] = True
     return opts
 
 
 def count_programs(doc):
-    return len(doc.get("programs") or [])
+    """Programs in a cobfront AST, nested ones included."""
+    def n(progs):
+        return sum(1 + n(p.get("nested") or []) for p in progs)
+    return n(doc.get("programs") or [])
+
+
+def machine_reason(doc):
+    """Why a source needs the machine backend (what the classic backend
+    cannot build: several or nested programs, or a subprogram that takes
+    parameters through a LINKAGE SECTION / PROCEDURE DIVISION USING), or
+    None when the classic backend can compile it."""
+    progs = doc.get("programs") or []
+    if count_programs(doc) > 1:
+        return "several programs"
+    for p in progs:
+        if (p.get("data") or {}).get("linkage"):
+            return "LINKAGE SECTION"
+        if (p.get("procedure") or {}).get("using"):
+            return "PROCEDURE DIVISION USING"
+    return None
 
 
 def compile_path(path, parser="auto", include=(), trace=None):
@@ -8744,7 +9148,8 @@ def main(argv=None):
                          "machine: any number of programs in one byte-exact "
                          "memory, CALL between them (needs cobfront); auto: "
                          "machine when there is more than one source or "
-                         "program, classic otherwise (env: COBOL2RUST_BACKEND)")
+                         "program (nested ones too) or a LINKAGE SECTION, "
+                         "classic otherwise (env: COBOL2RUST_BACKEND)")
     ap.add_argument("--entry", help="machine backend: the program to start "
                     "(PROGRAM-ID or AS name; default: the first one)")
     ap.add_argument("-I", dest="include", action="append", default=[],
@@ -8752,6 +9157,11 @@ def main(argv=None):
     ap.add_argument("--stack-mb", type=int, default=1024,
                     help="machine backend: stack for the COBOL call chain, "
                          "in MiB (recursive programs go deep)")
+    ap.add_argument("--static-call", action="store_true",
+                    help="machine backend: a CALL of a literal name that is "
+                         "no COBOL program in the run unit calls the C "
+                         "function of that name (cobc -fstatic-call), "
+                         "linked from libc or a library given to rustc")
     ap.add_argument("--trace", action="store_true",
                     help="classic backend: build a program that records its "
                          "run for cobrewind, the time-travel debugger, when "
@@ -8764,12 +9174,12 @@ def main(argv=None):
         backend = args.backend
         if backend == "auto":
             backend = "classic"
-            if len(args.source) > 1 or args.entry:
+            if len(args.source) > 1 or args.entry or args.static_call:
                 backend = "machine"
             elif args.parser != "legacy":
                 exe = find_cobfront()
-                if exe is not None and count_programs(
-                        cobfront_json(args.source[0], exe, args.include)) > 1:
+                if exe is not None and machine_reason(
+                        cobfront_json(args.source[0], exe, args.include)):
                     backend = "machine"
         syms = {} if args.trace else None
         if backend == "machine":
@@ -8778,7 +9188,8 @@ def main(argv=None):
                                  "only so far (one program, --backend "
                                  "classic)")
             rust, prog = compile_machine(args.source, args.entry,
-                                         args.include, args.stack_mb)
+                                         args.include, args.stack_mb,
+                                         args.static_call)
         else:
             if len(args.source) > 1:
                 raise CobolError("the classic backend compiles one source "
