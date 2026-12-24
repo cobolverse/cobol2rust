@@ -496,6 +496,11 @@ which the classic one-program backend cannot model.
 - [x] Per-file cobc dialect flags from a first-line `cobc:` (or
       cobolc's `c2cob-cobc:`) comment: `-fsign=EBCDIC`, `-fnotrunc`,
       `-fbinary-size=`
+- [x] POINTER / PROGRAM-POINTER: SET TO ENTRY / NULL / ADDRESS OF / another
+      pointer, = NULL, CALL through a PROGRAM-POINTER (golden
+      examples/machine/pointers.cbl). Not yet: SET ADDRESS OF, ALLOCATE.
+      ENTRY finds any program of the run unit, where cobc finds only the
+      ones a CALL could reach (a sibling nested program gives NULL)
 - [x] Reference modification and subscripts with division truncate each
       step like GnuCOBOL; CBL_AND/OR/XOR/NOT
 - [x] FUNCTION TRIM (LEADING / TRAILING) and STORED-CHAR-LENGTH

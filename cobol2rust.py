@@ -6389,7 +6389,9 @@ def m_classify(it, inherited_usage):
     elif ut == 'Pointer':
         # 8 bytes of native pointer, as cobc lays it out. So far it only
         # takes a C function's result (CALL ... RETURNING, --static-call)
-        # and is read through a REDEFINES; other uses are refused.
+        # and is read through a REDEFINES. POINTER and PROGRAM-POINTER values
+        # use the same 8-byte representation, including NULL and pointer
+        # dispatch code.
         it.kind = 'ptr'
         it.size = 8
     else:
@@ -6591,11 +6593,29 @@ class Machine:
         for i, p in enumerate(progs):
             self.progs.append(MProg(p, i))
         self.byext = {}
+        self.ext_entries = []      # SET ... TO ENTRY names not in this run unit
+        self.ptr_calls = False     # some CALL goes through a PROGRAM-POINTER
         for pr in self.progs:
             self.byext.setdefault(pr.ext, pr)
             self.byext.setdefault(pr.name, pr)
         # RETURN-CODE: a global BINARY-LONG
         self.rc_addr = self.alloc(4)
+
+    def dispatch_call(self, ptr, args):
+        self.ptr_calls = True
+        return '{ let pv = %s; call_ptr(m, pv, %s) }' % (ptr, args)
+
+    def call_ptr_fn(self, progs):
+        """fn call_ptr: CALL through a PROGRAM-POINTER value."""
+        L = ['fn call_ptr(m: &mut M, p: u64, a: &[usize]) {', '    match p {']
+        for pr in progs:
+            L.append('        x if x == PTR_PROG + %d => %s(m, a),' % (pr.idx + 1, pr.fn))
+        for k, name in enumerate(self.ext_entries):
+            L.append('        x if x == PTR_EXT + %d => nomod(m, %s),' % (k, m_rbytes(name.encode())))
+        L.append('        0 => nomod(m, b"NULL"),')
+        L.append('        _ => nomod(m, b"(not a PROGRAM-POINTER)"),')
+        L += ['    }', '}']
+        return L
 
     def alloc(self, n, align=8):
         base = (self.static_size + align - 1) // align * align
@@ -6759,7 +6779,8 @@ class Machine:
 
 
 def m_calls_in(o):
-    """Literal CALL targets in a procedure (recursively)."""
+    """Literal CALL targets in a procedure (recursively), and the programs
+    it takes a PROGRAM-POINTER to (SET ... TO ENTRY "name")."""
     out = []
 
     def walk(x):
@@ -6768,6 +6789,10 @@ def m_calls_in(o):
                 prog = x.get('program') or {}
                 if prog.get('type') == 'Literal':
                     out.append(prog['lit']['value'])
+            if x.get('type') == 'ToEntry':
+                v = x.get('value') or {}
+                if v.get('type') == 'Literal':
+                    out.append(v['lit']['value'])
             for v in x.values():
                 walk(v)
         elif isinstance(x, list):
@@ -8030,8 +8055,31 @@ class MGen:
         at = act['type']
         for t in s['targets']:
             tu = m_unwrap(t)
+            if tu.get('type') == 'AddressOf' or 'address_of' in tu:
+                mdie('SET ADDRESS OF is not supported yet')
             ident = tu['ident'] if tu.get('type') == 'Ident' else tu
-            if at == 'ToTrue':
+            if at in ('ToEntry', 'ToNull', 'ToAddressOf') or (
+                    at == 'To' and self.ref(ident).item.kind == 'ptr'):
+                r = self.ptr_ref(ident, 'SET')
+                if at == 'ToEntry':
+                    v = m_unwrap(act['value'])
+                    if v.get('type') != 'Literal':
+                        mdie('SET ... TO ENTRY of a data-name is not supported yet')
+                    code = self.ptr_code(v['lit']['value'])
+                elif at == 'ToNull':
+                    code = '0u64'
+                elif at == 'ToAddressOf':
+                    code = '(%s) as u64 + 1' % self.ref(act['ident']).addr
+                else:
+                    v = m_unwrap(act['value'])
+                    if v.get('type') == 'Figurative' and v.get('fig') == 'Null':
+                        code = '0u64'
+                    elif v.get('type') == 'Ident':
+                        code = 'rptr(m, %s)' % self.ptr_ref(v['ident'], 'SET').addr
+                    else:
+                        mdie('SET pointer TO %s' % v.get('type'))
+                self.emit('{ let v: u64 = %s; wptr(m, %s, v); }' % (code, r.addr))
+            elif at == 'ToTrue':
                 name = ident['name'].upper()
                 cands = [it for it in self.pr.sym.get(name, []) if it.kind == 'cond']
                 if not cands:
@@ -8058,10 +8106,22 @@ class MGen:
 
     def s_Call(self, s):
         prog = m_unwrap(s['program'])
+        using = s.get('using') or []
+        if prog.get('type') == 'Ident':
+            # CALL of a PROGRAM-POINTER: dispatch on what it holds
+            pr = self.ref(prog['ident'])
+            if pr.item.kind != 'ptr':
+                mdie('CALL of a data-name is not supported yet (only a '
+                     'PROGRAM-POINTER)')
+            for h in s.get('handlers') or []:
+                if h.get('kind') in ('Exception', 'Overflow'):
+                    mdie('CALL of a PROGRAM-POINTER with ON EXCEPTION is not '
+                         'supported yet')
+            self.call_args(s, using, ('ptr', 'rptr(m, %s)' % pr.addr))
+            return
         if prog.get('type') != 'Literal':
             mdie('CALL of a data-name is not supported yet')
         name = prog['lit']['value']
-        using = s.get('using') or []
         if name in ('CBL_AND', 'CBL_OR', 'CBL_XOR'):
             if len(using) != 3:
                 mdie('%s needs three arguments' % name)
@@ -8090,6 +8150,11 @@ class MGen:
             else:
                 self.emit('nomod(m, %s);' % m_rbytes(name.encode()))
             return
+        self.call_args(s, using, ('fn', tgt.fn))
+
+    def call_args(self, s, using, callee):
+        """CALL's arguments, the call (callee ('fn', rust fn) or ('ptr',
+        u64 code of a PROGRAM-POINTER)), RETURNING."""
         self.emit('{')
         self.ind += 1
         args = []
@@ -8123,7 +8188,11 @@ class MGen:
             # leaves the caller's own RETURN-CODE as it was (GnuCOBOL does this)
             rc = self.ref({'name': 'RETURN-CODE', 'qualifiers': [], 'subscripts': [], 'refmod': None})
             self.emit('let rcsave = m.mem[%s..%s + %s].to_vec();' % (rc.addr, rc.addr, rc.len))
-        self.emit('m.depth += 1; %s(m, &[%s]); m.depth -= 1;' % (tgt.fn, ', '.join(args)))
+        if callee[0] == 'fn':
+            self.emit('m.depth += 1; %s(m, &[%s]); m.depth -= 1;' % (callee[1], ', '.join(args)))
+        else:
+            self.emit('m.depth += 1; let pa: &[usize] = &[%s]; %s; m.depth -= 1;'
+                      % (', '.join(args), self.m.dispatch_call(callee[1], 'pa')))
         if temps:
             self.emit('m.mem.truncate(mark);')
         if rc is not None:
@@ -8132,6 +8201,26 @@ class MGen:
             self.emit('{ let d = %s; m.mem[d..d + %s].copy_from_slice(&rcsave); }' % (rc.addr, rc.len))
         self.ind -= 1
         self.emit('}')
+
+    def ptr_code(self, name):
+        """The u64 a PROGRAM-POINTER holds for SET ... TO ENTRY name: the
+        program's index + 1 + PTR_PROG, or PTR_EXT + k for the k-th name
+        that is not a program of this run unit (CALL of it then fails like
+        a CALL of a missing module). A data pointer (SET ... TO ADDRESS OF)
+        holds its address + 1, so NULL (0) is neither."""
+        tgt = self.m.byext.get(name)
+        if tgt is not None:
+            return 'PTR_PROG + %d' % (tgt.idx + 1)
+        ext = self.m.ext_entries
+        if name not in ext:
+            ext.append(name)
+        return 'PTR_EXT + %d' % ext.index(name)
+
+    def ptr_ref(self, ident, what):
+        r = self.ref(ident)
+        if r.item.kind != 'ptr' or r.refmod:
+            mdie('%s: %s is not a POINTER' % (what, r.item.name))
+        return r
 
     def c_call(self, name, using, s):
         """--static-call: CALL "name" of a program not in the run unit is a
@@ -8417,6 +8506,8 @@ def machine_generate(doc, entry=None, stack_mb=2048, static_call=False):
     for pr in progs:
         g = MGen(mach, pr)
         parts += g.program()
+    if mach.ptr_calls:
+        parts += mach.call_ptr_fn(progs)
     parts += m_extern_block(mach.cfuncs)
     parts.append(MACHINE_MAIN.replace('@ENTRY@', mach.entry_prog.fn).replace('@STACK@', str(stack_mb)))
     return '\n'.join(parts) + '\n'
@@ -8498,6 +8589,11 @@ static OVF: AtomicBool = AtomicBool::new(false);
     eprintln!("cobol2rust: arithmetic overflow (size error with no ON SIZE ERROR)");
     std::process::exit(70)
 }
+// PROGRAM-POINTER values: a program of this run unit, or a name that is not
+const PTR_PROG: u64 = 1 << 48;
+const PTR_EXT: u64 = 2 << 48;
+fn rptr(m: &M, a: usize) -> u64 { u64::from_ne_bytes(m.mem[a..a + 8].try_into().unwrap()) }
+fn wptr(m: &mut M, a: usize, v: u64) { m.mem[a..a + 8].copy_from_slice(&v.to_ne_bytes()); }
 #[cold] fn nomod(m: &mut M, name: &[u8]) {
     let _ = m.out.flush();
     eprintln!("libcob: error: module '{}' not found", String::from_utf8_lossy(name));
