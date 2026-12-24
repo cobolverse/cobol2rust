@@ -1912,9 +1912,24 @@ class Parser:
     # STOP RUN / STOP RUNNING
     def st_stop(self):
         self.next()
+        status = None
         if self.at_word("RUNNING") or self.at_word("RUN"):
             self.next()
-        return {"k": "stop", "closed": False}
+            # GnuCOBOL extension: STOP RUN WITH ERROR STATUS n ends the run
+            # with exit status n (cobol-conformance C21, confirmed against
+            # GnuCOBOL 3.2).  Previously the "WITH ERROR STATUS n" tail was
+            # silently dropped and the run exited 0.
+            if self.at_word("WITH"):
+                self.next()
+                self.expect_word("ERROR")
+                self.expect_word("STATUS")
+                tok = self.next()
+                if tok[0] != "num":
+                    raise CobolError(f"line {tok[2]}: STOP RUN WITH ERROR "
+                                     f"STATUS expects a number, found "
+                                     f"{tok[1]!r}")
+                status = int(tok[1])
+        return {"k": "stop", "status": status, "closed": False}
 
     # SET x TO y
     def st_set(self):
@@ -3233,9 +3248,27 @@ class CobfrontParser:
         return {"k": "stop"}
 
     def _st_stop(self, s, line):
-        if s["kind"]["type"] != "Run":
+        kind = s["kind"]
+        if kind["type"] != "Run":
             raise self.err(line, "STOP literal is not supported")
-        return {"k": "stop"}
+        # STOP RUN WITH ERROR STATUS n / STOP RUN RETURNING n: cobfront puts
+        # the status in kind.returning (a Numeric literal).  Propagate it so
+        # the run unit exits with that status (cobol-conformance C21,
+        # confirmed against GnuCOBOL 3.2).  Previously the status was dropped
+        # and the run always exited 0.
+        status = None
+        ret = kind.get("returning")
+        if ret is not None:
+            lit = ret.get("lit") if isinstance(ret, dict) else None
+            if lit is None:
+                raise self.err(line, "STOP RUN RETURNING expects a literal")
+            raw = lit.get("value", lit.get("text"))
+            try:
+                status = int(raw)
+            except (TypeError, ValueError):
+                raise self.err(line, f"STOP RUN RETURNING status {raw!r} "
+                               "is not a number")
+        return {"k": "stop", "status": status}
 
     def _st_set(self, s, line):
         dests = [self._operand(t, line) for t in s["targets"]]
@@ -4952,7 +4985,12 @@ class CodeGen:
             acc, acc_t = terms[0]
             for cb, tb in terms[1:]:
                 ca, cb2, t = self.unify(acc, acc_t, cb, tb)
-                op = "+" if k == "add" else "-"
+                # Terms of a SUBTRACT are all subtrahends: accumulate their
+                # SUM, then subtract the sum from the destination
+                # (SUBTRACT a b FROM c == c - a - b == c - (a + b)).  Using
+                # "-" here gave c - (a - b) == c - a + b, the wrong sign on
+                # every term after the first (cobol-conformance A01).
+                op = "+"
                 acc, acc_t = f"({ca} {op} {cb2})", t
             mode = s.get("mode", "to")
             if s.get("giving"):
@@ -5362,7 +5400,17 @@ class CodeGen:
                         f"{self.conv('__p.trim().parse::<%s>().unwrap_or_default()' % rt, rt, dit)}; }}")
             if s["count"] is not None:
                 cit = self.item(s["count"])
-                cnt_code = "std::cmp::min(__parts.len(), %d) as i64" % len(ditems)
+                # COUNT IN receives the length of the FIRST delimited part
+                # (GnuCOBOL 3.2 behaviour, confirmed on three cases):
+                #   UNSTRING "AB;CDE"        INTO P1          COUNT IN -> 2
+                #   UNSTRING "A;BCDE"        INTO P1          COUNT IN -> 1
+                #   UNSTRING "one,two,three" INTO M T O CNT IN          -> 3
+                # It is NOT the number of parts ("A;BCDE" has two parts but
+                # counts 1) and NOT the part delivered to the receiver COUNT
+                # IN follows: stringtest's last part is "three" plus the
+                # field's trailing padding (32 chars), not 3.
+                cnt_code = ("__parts.get(0).map_or(0, |__q| "
+                            "__q.chars().count()) as i64")
                 lines.append("ctx.%s = %s;" % (cit["field"],
                                                 self.conv(cnt_code, "i64", cit)))
             if s.get("counts"):
@@ -5425,7 +5473,19 @@ class CodeGen:
             self.L(i, "EXIT SECTION", f"pc = {last['end']};")
 
         elif k == "stop":
-            self.L(i, "STOP RUN", "pc = usize::MAX;")
+            # STOP RUN WITH ERROR STATUS n sets RETURN-CODE so the run-unit
+            # exit status is n (cobol-conformance C21); the program-end code
+            # exits with RETURN-CODE.
+            if s.get("status") is not None:
+                rc = self.items_by_name["RETURN-CODE"]["field"]
+                # ONE match arm doing both jobs.  Two self.L calls with the
+                # same pc key would emit two arms -- the second unreachable
+                # and the first never setting pc, looping forever.
+                self.L(i, "STOP RUN WITH ERROR STATUS",
+                       ["ctx.%s = %d;" % (rc, s["status"]),
+                        "pc = usize::MAX;"])
+            else:
+                self.L(i, "STOP RUN", "pc = usize::MAX;")
 
         elif k == "inspect":
             tgt_node = s["tgt"]
