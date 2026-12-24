@@ -5839,11 +5839,15 @@ fn __string_into(old: &str, sent: &str, n: usize) -> String {
 }
 
 fn pad_str(s: &str, n: usize) -> String {
-    let mut out = String::from(s);
-    while out.chars().count() < n {
-        out.push(' ');
+    let mut out = String::with_capacity(n);
+    if s.is_ascii() {
+        out.push_str(&s[..s.len().min(n)]);
+    } else {
+        out.extend(s.chars().take(n));
     }
-    out.chars().take(n).collect()
+    let have = if s.is_ascii() { out.len() } else { out.chars().count() };
+    out.extend(std::iter::repeat(' ').take(n - have));
+    out
 }
 
 fn fmt_f64(v: f64, dec: u32) -> String {
@@ -5898,6 +5902,9 @@ fn __refmod_set(s: &str, start: i64, len: Option<i64>, v: &str, fill: bool) -> S
 // render at 15 - idigits places keeps the noise rounded off the string.
 fn __trunc_f64(x: f64, dec: u32) -> f64 {
     let mag = x.abs();
+    if let Some(v) = __trunc_near(mag, dec) {
+        return if x.is_sign_negative() { -v } else { v };
+    }
     let idig = if mag >= 1.0 { mag.log10().floor() as i32 + 1 } else { 0 };
     let extra = (15 - idig - dec as i32).clamp(1, 9);
     let s = format!("{:.*}", (dec as i32 + extra) as usize, x);
@@ -5916,6 +5923,31 @@ fn __trunc_f64(x: f64, dec: u32) -> f64 {
     let mag = if dec == 0 { ip } else { format!("{}.{}", ip, cut) };
     let v: f64 = mag.parse().unwrap_or(0.0);
     if neg { -v } else { v }
+}
+
+// What __trunc_f64 finds by writing the number out, found by arithmetic for
+// mag up to 11 digits.  Scaled by 10^dec, the cut is at an integer.  Closer
+// below one than half the last digit written, the number rounds up to it.
+// None when that is too close to call in f64: then the digits decide.
+fn __trunc_near(mag: f64, dec: u32) -> Option<f64> {
+    const P: [f64; 12] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11];
+    if dec > 6 { return None; }
+    let p = P[dec as usize];
+    let t = mag * p;
+    if !(t < 1e11) { return None; }
+    let idig = P.iter().take_while(|&&q| mag >= q).count();
+    let extra = (15 - idig as i32 - dec as i32).clamp(1, 9);
+    let half = 0.5 / P[extra as usize];
+    let err = t * f64::EPSILON;    // more than the product can be off by
+    let near = t.round();
+    let d = (t - near).abs();
+    if d + err < half {
+        Some(near / p)
+    } else if d - err > half {
+        Some(t.floor() / p)
+    } else {
+        None
+    }
 }
 
 fn scmp(a: &str, b: &str) -> std::cmp::Ordering {
