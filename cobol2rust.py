@@ -7053,6 +7053,10 @@ class MProg:
         self.ws_records = []
         self.linkage = []          # 01 items in USING order
         self.files = {}            # FD name -> dict
+        self.initial = any(str(a).upper() == 'INITIAL'
+                           for a in (p.get('attributes') or []))
+        self.ws_inits = []         # (base, img): this program's WORKING-STORAGE
+                                   # image, re-written on every CALL when IS INITIAL
 
 
 def _m_names(it):
@@ -7169,6 +7173,7 @@ class Machine:
             r = root.get(id(rec), rec)
             need[id(r)] = max(need.get(id(r), 0), sizes[id(rec)])
         bases = {}
+        __ws0 = len(self.inits)
         for rec in ws:
             end = sizes[id(rec)]
             if id(rec) in root:
@@ -7193,6 +7198,7 @@ class Machine:
                 self.inits.append((base, bytes(img)))
             bases[id(rec)] = base
             m_finish(rec, rec, ('static', base), [])
+        pr.ws_inits = self.inits[__ws0:]   # this program's WORKING-STORAGE image
         # FILE SECTION
         for fd in d.get('files') or []:
             recs = m_build_items(fd.get('records') or [], None, None, out)
@@ -8931,6 +8937,10 @@ class MGen:
         if pr.nargs:
             L.append('    if a.len() < %d { arg_missing(%s); }' % (pr.nargs, m_rbytes(pr.ext.encode())))
         L.append('    let mark = m.mem.len();')
+        if pr.initial and pr.ws_inits:
+            # IS INITIAL: re-write this program's WORKING-STORAGE image on
+            # every CALL, not just once at program load.
+            L += m_init_code(pr.ws_inits)
         if pr.ls_size:
             if pr.ls_image and any(pr.ls_image):
                 L.append('    m.mem.extend_from_slice(%s);' % m_rbytes(pr.ls_image))
