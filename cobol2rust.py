@@ -1450,8 +1450,15 @@ class Parser:
         self.next()
         dest = self.parse_item()
         # the standard form is COMPUTE identifier ROUNDED = expr
-        # (cobol2rust#5); the old trailing ROUNDED is still accepted
+        # (cobol2rust#5); the old trailing ROUNDED is still accepted.
+        # GnuCOBOL's ROUNDED MODE IS <mode> selects the rounding rule.
         rounded = self.eat_word("ROUNDED")
+        round_mode = None
+        if rounded and self.at_word("MODE"):
+            self.next()
+            self.eat_word("IS")
+            if self.peek()[0] == "word":
+                round_mode = self.next()[1].upper()
         if not (self.peek()[0] == "op" and self.peek()[1] == "="):
             raise CobolError(f"line {self.peek()[2]}: COMPUTE expects '=' after destination")
         self.next()
@@ -1461,7 +1468,7 @@ class Parser:
         if self.at_word("END-COMPUTE"):
             self.next()
         return {"k": "compute", "dest": dest, "expr": expr,
-                "rounded": rounded,
+                "rounded": rounded, "round_mode": round_mode,
                 "onsize": on_body, "notonsize": noton_body, "closed": False}
 
     # -- shared piece: a STRING/UNSTRING source with optional DELIMITED BY --
@@ -3028,9 +3035,14 @@ class CobfrontParser:
             raise self.err(line, "COMPUTE with several receiving items is "
                            "not supported")
         tg = s["targets"][0]
+        rv = tg.get("rounded")
+        # cobfront encodes ROUNDED MODE IS <mode> as rounded: {"mode": "..."};
+        # a plain ROUNDED is a non-dict (or a dict without a "mode" key).
+        round_mode = rv.get("mode") if isinstance(rv, dict) else None
         return {"k": "compute", "dest": self._ident(tg["ident"]),
                 "expr": self._expr(s["expr"], line),
-                "rounded": tg.get("rounded") is not None,
+                "rounded": rv is not None,
+                "round_mode": round_mode,
                 "onsize": h.get(("Overflow", False),
                                 h.get(("SizeError", False))),
                 "notonsize": h.get(("Overflow", True),
@@ -4431,6 +4443,17 @@ class CodeGen:
 
     _EXACT_MAX_DIGITS = 36
 
+    # COMPUTE ... ROUNDED MODE IS <mode> (GnuCOBOL extension): maps the
+    # mode keyword to the i128 rounding helper emitted into PRELUDE.
+    _ROUND_MODE_FN = {
+        "NEAREST-EVEN":           "__rnd_nearest_even",
+        "TRUNCATION":             "__rnd_trunc",
+        "AWAY-FROM-ZERO":         "__rnd_away",
+        "NEAREST-AWAY-FROM-ZERO": "__rnd_half_away",
+        "TOWARD-GREATER":         "__rnd_ceil",
+        "NEAREST-TOWARD-ZERO":    "__rnd_nearest_tz",
+    }
+
     def _exact(self, node):
         """(code, scale, digits): node as an exact i128 holding its value
         times 10**scale; digits bounds the significant digits. None when the
@@ -4486,7 +4509,7 @@ class CodeGen:
                     max(ld + sc - ls, rd + sc - rs) + 1)
         return None
 
-    def _exact_result(self, node, dest_it, rounded):
+    def _exact_result(self, node, dest_it, rounded, mode=None):
         """(code, type) for an exact COMPUTE result already scaled to the
         receiver's decimals (truncated, or rounded half away from zero for
         ROUNDED), or None when the expression needs f64."""
@@ -4504,9 +4527,19 @@ class CodeGen:
         if sc > dd:
             p = 10 ** (sc - dd)
             if rounded:
-                code = (f"{{ let __x: i128 = {code}; let __h = {p // 2}i128; "
-                        f"(if __x < 0 {{ __x - __h }} else {{ __x + __h }})"
-                        f" / {p}i128 }}")
+                fn = self._ROUND_MODE_FN.get(mode) if mode else None
+                if mode and fn is None:
+                    raise CobolError(
+                        f"line {node.get('line', '?')}: unsupported "
+                        f"ROUNDED MODE IS {mode} (supported: NEAREST-EVEN, "
+                        f"TRUNCATION, AWAY-FROM-ZERO, NEAREST-AWAY-FROM-ZERO, "
+                        f"TOWARD-GREATER, NEAREST-TOWARD-ZERO)")
+                if fn:
+                    code = f"{fn}(({code}), {p}i128)"
+                else:
+                    code = (f"{{ let __x: i128 = {code}; let __h = {p // 2}i128; "
+                            f"(if __x < 0 {{ __x - __h }} else {{ __x + __h }})"
+                            f" / {p}i128 }}")
             else:
                 code = f"({code} / {p}i128)"   # i128 / truncates toward 0
         elif sc < dd:
@@ -5103,7 +5136,8 @@ class CodeGen:
 
         elif k == "compute":
             dit = self.item(s["dest"])
-            exact = self._exact_result(s["expr"], dit, s.get("rounded"))
+            exact = self._exact_result(s["expr"], dit, s.get("rounded"),
+                                       s.get("round_mode"))
             if exact is not None:
                 ec, et = exact
             else:
@@ -6531,6 +6565,55 @@ fn __edit_fmt(v: f64, pic: &str) -> String {
     }
     if neg && !sign_seen { out.insert(0, '-'); }
     out
+}
+
+// COMPUTE ... ROUNDED MODE IS <mode> (GnuCOBOL extension).  Each helper
+// rounds the exact quotient q / d (d > 0) to an integer with the named
+// rule; q and d are i128 so the arithmetic stays exact.  Probe-verified:
+//   NEAREST-EVEN 2.5->2   TRUNCATION 2.9->2   AWAY-FROM-ZERO -2.1->-3
+//   TOWARD-GREATER -2.9->-2   NEAREST-TOWARD-ZERO 2.5->2
+fn __rnd_trunc(q: i128, d: i128) -> i128 { q / d }
+fn __rnd_half_away(q: i128, d: i128) -> i128 {
+    let h = d / 2;
+    if q < 0 { (q - h) / d } else { (q + h) / d }
+}
+fn __rnd_nearest_even(q: i128, d: i128) -> i128 {
+    let b = q / d;
+    let r = q - b * d;
+    let ar = if r < 0 { -r } else { r };
+    if 2 * ar < d {
+        b
+    } else if 2 * ar > d {
+        if q < 0 { b - 1 } else { b + 1 }
+    } else if b % 2 == 0 {
+        b
+    } else if q < 0 {
+        b - 1
+    } else {
+        b + 1
+    }
+}
+fn __rnd_away(q: i128, d: i128) -> i128 {
+    if q % d == 0 {
+        q / d
+    } else if q > 0 {
+        q / d + 1
+    } else {
+        q / d - 1
+    }
+}
+fn __rnd_ceil(q: i128, d: i128) -> i128 {
+    if q > 0 && q % d != 0 { q / d + 1 } else { q / d }
+}
+fn __rnd_nearest_tz(q: i128, d: i128) -> i128 {
+    let b = q / d;
+    let r = q - b * d;
+    let ar = if r < 0 { -r } else { r };
+    if 2 * ar > d {
+        if q < 0 { b - 1 } else { b + 1 }
+    } else {
+        b
+    }
 }
 
 """
